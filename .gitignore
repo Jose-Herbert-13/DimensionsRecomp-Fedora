@@ -49,6 +49,9 @@ game.log.*
 *.7[zZ]
 *.[rR][aA][rR]
 *.rpm
+!/releases/
+/releases/*
+!/releases/dimensions-recompiled-launcher-*.rpm
 *.[xX][eE][xX]
 *.[xX][eE][xX][pP]
 *.[dD][aA][tT]
