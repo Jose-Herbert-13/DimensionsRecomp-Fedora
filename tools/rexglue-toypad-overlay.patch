@@ -1,0 +1,297 @@
+--- a/include/rex/input/portal/emulated_toypad.h
++++ b/include/rex/input/portal/emulated_toypad.h
+@@ -18,6 +18,7 @@
+ #include <optional>
+ #include <queue>
+ #include <string>
++#include <string_view>
+ #include <thread>
+ #include <vector>
+ 
+@@ -80,6 +81,17 @@
+   // True while the companion app's picker overlay is open; gamepad input
+   // should not reach the game.
+   static bool IsPickerInputActive();
++
++  struct OverlaySnapshot {
++    std::array<std::optional<uint32_t>, kToypadFigureCount> figures;
++    std::array<PadLed, 3> lights;
++  };
++  OverlaySnapshot ReadOverlaySnapshot();
++  static std::optional<uint32_t> ReadOverlayTokenModel(std::string_view path);
++  std::optional<uint8_t> FindOverlayToken(std::string_view path);
++  bool SetOverlayFigure(uint8_t index, std::optional<uint32_t> id,
++                        std::string backing_file = {}, uint32_t serial = 0);
++  bool MoveOverlayFigure(uint8_t from, uint8_t to);
+ 
+   // Listener-driven state changes (called from the listener thread).
+   uint32_t LoadFigure(const std::array<uint8_t, kToypadTagSize>& buf, std::string file_path,
+--- a/src/input/portal/emulated_toypad.cpp
++++ b/src/input/portal/emulated_toypad.cpp
+@@ -30,6 +30,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <ctime>
++#include <filesystem>
+ #include <fstream>
+ 
+ #include <rex/logging.h>
+@@ -168,12 +169,26 @@
+   if (file_path.empty()) {
+     return;
+   }
+-  std::ofstream out(file_path, std::ios::binary | std::ios::trunc);
++  const std::filesystem::path path(file_path);
++  const bool overlay_token = path.extension() == ".tag";
++  const auto temp = overlay_token ? std::filesystem::path(file_path + ".tmp") : path;
++  std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+   if (!out) {
+     REXLOG_WARN("Toypad: could not save figure to {}", file_path);
+     return;
+   }
+   out.write(reinterpret_cast<const char*>(data.data()), data.size());
++  out.close();
++  if (overlay_token) {
++    std::error_code error;
++    if (out) {
++      std::filesystem::rename(temp, path, error);
++    }
++    if (!out || error) {
++      REXLOG_WARN("Toypad: could not commit token {}", file_path);
++      std::filesystem::remove(temp, error);
++    }
++  }
+ }
+ 
+ EmulatedToypad::EmulatedToypad() : Portal() {
+@@ -630,6 +645,10 @@
+ }
+ 
+ uint32_t EmulatedToypad::GetFigureId(const std::array<uint8_t, kToypadTagSize>& buf) {
++  const uint32_t model = ReadLE32(buf.data() + 36 * 4);
++  if (!model || buf[0x99] == 1) {
++    return model;
++  }
+   const std::array<uint8_t, 16> figure_key = GenerateFigureKey(buf);
+   const std::array<uint8_t, 8> decrypted = Decrypt(&buf[36 * 4], figure_key);
+   const uint32_t fig_num = ReadLE32(decrypted.data());
+@@ -690,11 +709,22 @@
+   if (const uint8_t figure_index = index - 1; figure_index < kToypadFigureCount) {
+     ToypadFigure& figure = figures_[figure_index];
+     if (figure.index != 255 && page < 0x2D) {
+-      // Id is written to page 36.
+-      if (page == 36) {
+-        figure.id = ReadLE32(to_write_buf);
++      std::memcpy(figure.data.data() + (page * 4), to_write_buf, 4);
++      const uint32_t model = ReadLE32(to_write_buf);
++      const bool vehicle_model = model >= 1000 && model <= 0xFFFF;
++      // Preserve the wire page as well as the normalized vehicle data.
++      // Some builds of the game use pages 23–25 for the same writes as 35–37.
++      const bool overlay_token = std::string_view(figure.file_path).ends_with(".tag");
++      if (overlay_token && page >= 23 && page <= 25 && (page != 24 || vehicle_model)) {
++        std::memcpy(figure.data.data() + ((page + 12) * 4), to_write_buf, 4);
+       }
+-      std::memcpy(figure.data.data() + (page * 4), to_write_buf, 4);
++      if (page == 36 || (overlay_token && page == 24 && vehicle_model)) {
++        if (overlay_token && vehicle_model) {
++          figure.data[0x99] = 1;
++        }
++        figure.id = GetFigureId(figure.data);
++        REXLOG_INFO("Toypad: slot {} model changed to {}", index, figure.id);
++      }
+       figure.Save();
+     }
+   }
+@@ -725,6 +755,121 @@
+ // ============================================================================
+ // Figure management (driven by the companion-app listener)
+ // ============================================================================
++
++namespace {
++// The two outside groups have three discs each. Index 3 is the center disc.
++constexpr std::array<uint8_t, kToypadFigureCount> kOverlayPads{2, 2, 2, 1, 3, 3, 3};
++
++bool LoadOverlayTag(std::string_view path, std::array<uint8_t, kToypadTagSize>& tag) {
++  std::ifstream file(std::filesystem::path(path), std::ios::binary);
++  return file.read(reinterpret_cast<char*>(tag.data()), tag.size()) &&
++         file.peek() == std::char_traits<char>::eof() && tag[0] == 0x04 &&
++         tag[1] == 0x52 && tag[2] == 0x58 &&
++         tag[8] == (tag[4] ^ tag[5] ^ tag[6] ^ tag[7]);
++}
++}  // namespace
++
++std::optional<uint32_t> EmulatedToypad::ReadOverlayTokenModel(std::string_view path) {
++  std::array<uint8_t, kToypadTagSize> tag{};
++  if (!LoadOverlayTag(path, tag)) {
++    return std::nullopt;
++  }
++  return GetFigureId(tag);
++}
++
++std::optional<uint8_t> EmulatedToypad::FindOverlayToken(std::string_view path) {
++  std::lock_guard lock(state_lock_);
++  for (uint8_t index = 0; index < figures_.size(); ++index) {
++    if (figures_[index].index != 255 && figures_[index].file_path == path) {
++      return index;
++    }
++  }
++  return std::nullopt;
++}
++
++EmulatedToypad::OverlaySnapshot EmulatedToypad::ReadOverlaySnapshot() {
++  std::lock_guard lock(state_lock_);
++  OverlaySnapshot snapshot{};
++  for (size_t i = 0; i < figures_.size(); ++i) {
++    if (figures_[i].index != 255) {
++      snapshot.figures[i] = figures_[i].id;
++    }
++  }
++  snapshot.lights = pad_leds_;
++  return snapshot;
++}
++
++bool EmulatedToypad::SetOverlayFigure(uint8_t index, std::optional<uint32_t> id,
++                                      std::string backing_file, uint32_t serial) {
++  if (index >= kToypadFigureCount) {
++    return false;
++  }
++  std::lock_guard command(command_lock_);
++  std::lock_guard state(state_lock_);
++  const auto pad = kOverlayPads[index];
++  auto& current = figures_[index];
++  if (id && current.index != 255 &&
++      (backing_file.empty() ? current.id == *id : current.file_path == backing_file)) {
++    return true;
++  }
++
++  std::array<uint8_t, kToypadTagSize> tag{};
++  if (id && !backing_file.empty()) {
++    std::error_code error;
++    const bool exists = std::filesystem::exists(backing_file, error);
++    if (error || (exists && !LoadOverlayTag(backing_file, tag))) {
++      return false;
++    }
++    if (exists) {
++      RemoveFigure(current.index != 255 ? current.pad : pad, index, true, false);
++      LoadFigure(tag, std::move(backing_file), pad, index, false);
++      return true;
++    }
++  }
++  RemoveFigure(current.index != 255 ? current.pad : pad, index, true, false);
++  if (!id) {
++    return true;
++  }
++
++  // Keep the tag identity when the game changes its vehicle model.
++  tag[0] = 0x04;
++  tag[1] = 0x52;
++  tag[2] = 0x58;
++  tag[3] = 0x88 ^ tag[0] ^ tag[1] ^ tag[2];
++  WriteLE32(tag.data() + 4, serial ? serial : *id);
++  tag[8] = tag[4] ^ tag[5] ^ tag[6] ^ tag[7];
++  constexpr std::array<uint8_t, 7> kHeader{0x48, 0x00, 0x00, 0xE1, 0x10, 0x12, 0x00};
++  std::copy(kHeader.begin(), kHeader.end(), tag.begin() + 9);
++  if (*id >= 1000) {
++    WriteLE32(tag.data() + 0x90, *id);
++    tag[0x99] = 1;
++  } else if (*id) {
++    std::array<uint8_t, 8> plain{};
++    WriteLE32(plain.data(), *id);
++    WriteLE32(plain.data() + 4, *id);
++    const auto encrypted = Encrypt(plain.data(), GenerateFigureKey(tag));
++    std::copy(encrypted.begin(), encrypted.end(), tag.begin() + 0x90);
++  }
++  LoadFigure(tag, std::move(backing_file), pad, index, false);
++  return true;
++}
++
++bool EmulatedToypad::MoveOverlayFigure(uint8_t from, uint8_t to) {
++  if (from >= kToypadFigureCount || to >= kToypadFigureCount || from == to) {
++    return false;
++  }
++  std::lock_guard command(command_lock_);
++  uint8_t old_pad;
++  {
++    std::lock_guard state(state_lock_);
++    old_pad = figures_[from].pad;
++  }
++  if (!TempRemove(from)) {
++    return false;
++  }
++  std::this_thread::sleep_for(kMovePickupDelay);
++  return MoveFigure(kOverlayPads[to], to, old_pad, from);
++}
+ 
+ uint32_t EmulatedToypad::LoadFigure(const std::array<uint8_t, kToypadTagSize>& buf,
+                                     std::string file_path, uint8_t pad, uint8_t index, bool lock) {
+--- a/include/rex/input/input_system.h
++++ b/include/rex/input/input_system.h
+@@ -57,6 +57,8 @@
+   static void SetGuestInputBlocked(bool blocked);
+   /// X_INPUT_GAMEPAD_* bits held on any user, as of the guest's latest poll.
+   static uint16_t HeldButtons();
++  static uint16_t HeldPhysicalButtons();
++  static void SetHostGamepadShortcut(uint16_t mask);
+ 
+   /// Raw non-controller HID device (the emulated LEGO Dimensions ToyPad),
+   /// reached from XamInputNonControllerGetRaw/SetRaw. Null when absent.
+--- a/src/input/input_system.cpp
++++ b/src/input/input_system.cpp
+@@ -236,6 +236,8 @@
+ namespace {
+ std::atomic<bool> g_guest_input_blocked{false};
+ std::array<std::atomic<uint16_t>, 4> g_held_buttons{};
++std::array<std::atomic<uint16_t>, 4> g_held_physical_buttons{};
++std::atomic<uint16_t> g_host_gamepad_shortcut{0};
+ }  // namespace
+ 
+ void InputSystem::SetGuestInputBlocked(bool blocked) { g_guest_input_blocked.store(blocked); }
+@@ -248,6 +250,18 @@
+   return buttons;
+ }
+ 
++uint16_t InputSystem::HeldPhysicalButtons() {
++  uint16_t buttons = 0;
++  for (const auto& held : g_held_physical_buttons) {
++    buttons |= held.load(std::memory_order_relaxed);
++  }
++  return buttons;
++}
++
++void InputSystem::SetHostGamepadShortcut(uint16_t mask) {
++  g_host_gamepad_shortcut.store(mask, std::memory_order_relaxed);
++}
++
+ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
+   SCOPE_profile_cpu_f("hid");
+   if (!assignment_) {
+@@ -260,6 +274,8 @@
+ 
+   X_INPUT_STATE merged = {};
+   bool any = false;
++  uint16_t physical_buttons = 0;
++  const uint16_t shortcut = g_host_gamepad_shortcut.load(std::memory_order_relaxed);
+   for (DeviceId id : ids) {
+     auto* driver = DriverForDevice(id);
+     if (!driver) {
+@@ -270,6 +286,12 @@
+       continue;
+     }
+     active_devices_.Observe(user_index, id, state.gamepad);
++    if (const auto* info = DeviceInfoFor(id); info && !info->synthetic) {
++      physical_buttons |= state.gamepad.buttons;
++      if (shortcut && (state.gamepad.buttons & shortcut) == shortcut) {
++        state.gamepad.buttons = uint16_t(state.gamepad.buttons) & uint16_t(~shortcut);
++      }
++    }
+     if (!any) {
+       merged = state;
+       any = true;
+@@ -279,6 +301,7 @@
+   }
+ 
+   if (user_index < g_held_buttons.size()) {
++    g_held_physical_buttons[user_index].store(physical_buttons, std::memory_order_relaxed);
+     g_held_buttons[user_index].store(any ? uint16_t(merged.gamepad.buttons) : 0,
+                                      std::memory_order_relaxed);
+   }

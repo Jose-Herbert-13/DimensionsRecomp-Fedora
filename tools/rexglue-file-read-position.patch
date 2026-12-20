@@ -1,0 +1,51 @@
+Honor explicit offset zero and stop at short scatter reads.
+
+--- a/src/system/xfile.cpp
++++ b/src/system/xfile.cpp
+@@ -142,5 +142,5 @@
+-  if (byte_offset == uint64_t(-1)) {
+-    // Read from current position.
++  if (byte_offset == uint64_t(-1) || byte_offset == uint64_t(-2)) {
++    // Use the current position for both the internal and guest seek sentinels.
+     byte_offset = position_;
+   }
+ 
+@@ -210,10 +210,7 @@
+                   buffer_length, true, true);
+             }
+ 
+-            if (byte_offset) {
+-              position_ = byte_offset;
+-            }
+-            position_ += bytes_read;
++            position_ = byte_offset + bytes_read;
+           }
+         }
+       }
+@@ -263,19 +260,19 @@
+     }
+ 
+     uint32_t bytes_read = 0;
+-    result = ReadInternal(
+-        read_buffer, read_length,
+-        byte_offset
+-            ? ((byte_offset != -1 && byte_offset != -2) ? byte_offset + read_total : byte_offset)
+-            : -1,
+-        &bytes_read, apc_context, false);
+-
++    result =
++        ReadInternal(read_buffer, read_length, byte_offset, &bytes_read, apc_context, false);
+     if (result != X_STATUS_SUCCESS) {
+       break;
+     }
+ 
+     read_total += bytes_read;
++    if (bytes_read < read_length) {
++      break;
++    }
+     read_remain -= read_length;
++    // ReadInternal advanced the file position; keep using it under file_lock_.
++    byte_offset = uint64_t(-1);
+   }
+ 
+   if (out_bytes_read) {

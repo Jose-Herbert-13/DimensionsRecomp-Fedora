@@ -1,0 +1,62 @@
+--- a/include/rex/system/xfile.h
++++ b/include/rex/system/xfile.h
+@@ -98,7 +98,8 @@
+                           X_IO_STATUS_BLOCK* io_status_block);
+ 
+   X_STATUS ReadScatter(uint32_t segments_guest_address, uint32_t length, uint64_t byte_offset,
+-                       uint32_t* out_bytes_read, uint32_t apc_context);
++                       uint32_t* out_bytes_read, uint32_t apc_context,
++                       X_IO_STATUS_BLOCK* io_status_block = nullptr);
+ 
+   X_STATUS Write(uint32_t buffer_guess_address, uint32_t buffer_length, uint64_t byte_offset,
+                  uint32_t* out_bytes_written, uint32_t apc_context);
+--- a/src/system/xfile.cpp
++++ b/src/system/xfile.cpp
+@@ -250,7 +250,8 @@
+ }
+ 
+ X_STATUS XFile::ReadScatter(uint32_t segments_guest_address, uint32_t length, uint64_t byte_offset,
+-                            uint32_t* out_bytes_read, uint32_t apc_context) {
++                            uint32_t* out_bytes_read, uint32_t apc_context,
++                            X_IO_STATUS_BLOCK* io_status_block) {
+   std::lock_guard<std::mutex> lock(file_lock_);
+   X_STATUS result = X_STATUS_SUCCESS;
+ 
+@@ -293,6 +294,12 @@
+     *out_bytes_read = uint32_t(read_total);
+   }
+ 
++  // Publish the complete scatter-read result before either waiter can run.
++  if (io_status_block) {
++    io_status_block->information = XSUCCEEDED(result) ? read_total : 0;
++    io_status_block->status = result;
++  }
++
+   XIOCompletion::IONotification notify;
+   notify.apc_context = apc_context;
+   notify.num_bytes = uint32_t(read_total);
+--- a/src/kernel/xboxkrnl/xboxkrnl_io.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_io.cpp
+@@ -373,11 +373,8 @@
+       uint32_t bytes_read = 0;
+       result = file->ReadScatter(segment_array.guest_address(), length,
+                                  byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : -1,
+-                                 &bytes_read, apc_context.guest_address());
+-      if (io_status_block) {
+-        io_status_block->status = result;
+-        io_status_block->information = bytes_read;
+-      }
++                                 &bytes_read, apc_context.guest_address(),
++                                 io_status_block.as<X_IO_STATUS_BLOCK*>());
+ 
+       // Queue the APC callback. It must be delivered via the APC mechanism even
+       // though were are completing immediately.
+@@ -422,7 +419,7 @@
+     }
+   }
+ 
+-  if (XFAILED(result) && io_status_block) {
++  if (XFAILED(result) && io_status_block && !signal_event) {
+     io_status_block->status = result;
+     io_status_block->information = 0;
+   }

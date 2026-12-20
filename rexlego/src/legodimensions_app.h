@@ -1,0 +1,304 @@
+// legodimensions - ReXGlue Recompiled Project
+//
+// Customize your app by overriding virtual hooks from rex::ReXApp.
+
+#pragma once
+
+#include <chrono>
+#include <cstdlib>
+#include <mutex>
+#include <string_view>
+#include <thread>
+
+#include <rex/logging.h>
+#include <rex/input/input_system.h>
+#include <rex/rex_app.h>
+#include <rex/runtime.h>
+#include <rex/cvar.h>
+#include <rex/ui/flags.h>
+#include <rex/ui/keybinds.h>
+#include <rex/ui/overlay/achievement_notification.h>
+
+#include "achievement_save.h"
+#include "achievement_ui.h"
+#include "cheat_menu.h"
+#include "discord_presence.h"
+#ifdef LEGODIMENSIONS_DEV_PROBES
+#include "area_watch.h"
+#endif
+#ifdef LEGODIMENSIONS_DEV_PROBES
+#include "hub_portrait.h"
+#endif
+#include "main_menu_extras.h"
+#include "mod_menu.h"
+#include "skip_cutscenes.h"
+#include "toypad_app.h"
+#if defined(__linux__)
+#include <rex/input/portal/emulated_toypad.h>
+
+#include "toypad_overlay.h"
+#endif
+#include "ui_theme.h"
+#include "updates.h"
+
+class LegodimensionsApp : public rex::ReXApp {
+ public:
+  using rex::ReXApp::ReXApp;
+
+  static std::unique_ptr<rex::ui::WindowedApp> Create(
+      rex::ui::WindowedAppContext& ctx) {
+    return std::unique_ptr<LegodimensionsApp>(new LegodimensionsApp(ctx, "legodimensions",
+        PPCImageConfig));
+  }
+
+#if defined(__linux__)
+  void OnPreSetup(rex::RuntimeConfig& config) override {
+    if (config.gpu_plugin.empty()) {
+      config.gpu_plugin = "xenos";
+    }
+    // Installed Windows configs may still request D3D12 or XInput.
+    rex::cvar::SetFlagByName("gpu_backend", "vulkan");
+    rex::cvar::SetFlagByName("input_backend", "sdl");
+  }
+#endif
+
+  void OnPostLoadXexImage() override {
+    achievement_catalog_ = legodimensions::achievements::LoadCatalog(*runtime(), user_data_root());
+    const auto title_id = runtime()->kernel_state()->title_id();
+    achievement_save_ = legodimensions::achievements::AchievementSave::Attach(
+        achievements(), user_data_root(), title_id);
+#if defined(__linux__)
+    legodimensions::achievements::ExportLauncherCatalog(
+        *runtime(), *achievement_catalog_, achievements(), user_data_root(), title_id);
+#endif
+  }
+
+  std::unique_ptr<rex::ui::ImGuiDialog> CreateAchievementsOverlay() override {
+    if (!imgui_drawer() || !achievement_catalog_) {
+      return nullptr;
+    }
+    return legodimensions::achievements::CreateOverlay(imgui_drawer(), immediate_drawer(),
+                                                       *runtime(), achievements(), achievement_catalog_);
+  }
+
+  std::unique_ptr<rex::ui::AchievementNotificationDialog> CreateAchievementNotificationDialog()
+      override {
+    if (!imgui_drawer() || !achievement_catalog_) {
+      return nullptr;
+    }
+    return legodimensions::achievements::CreateToast(imgui_drawer(), immediate_drawer(),
+                                                     *runtime(), achievement_catalog_);
+  }
+
+  // Publish Discord Rich Presence for as long as the game is up. Started here
+  // rather than earlier so a Discord that is not running yet costs nothing:
+  // the connection lives on its own thread and simply keeps retrying.
+  // The update check goes out here too: by this point the window is up, so a
+  // slow network cannot be mistaken for a slow launch. It costs nothing when
+  // updates_check is off, which is the point of the setting.
+  void OnPostSetup() override {
+#if defined(__linux__)
+    toypad_gamepad_mask_ = legodimensions::toypad::GamepadButtonMask();
+    rex::input::InputSystem::SetHostGamepadShortcut(toypad_gamepad_mask_);
+    if (const auto* open_pad = std::getenv("DIMENSIONS_OPEN_TOYPAD");
+        open_pad && std::string_view(open_pad) == "1" && imgui_drawer()) {
+      ToggleToyPad(imgui_drawer());
+    }
+#endif
+#ifdef LEGODIMENSIONS_DEV_PROBES
+    // Guest functions are registered by now, which is what the patch needs.
+    legodimensions::hub_portrait::Install();
+    // Must come before the presence starts: the presence asks it where the
+    // player is, and it can only answer once the accessor is wrapped.
+    legodimensions::area_watch::Install();
+#endif
+    legodimensions::cheats::InstallGraphicsToggles();
+    legodimensions::skip_cutscenes::Start();
+    legodimensions::discord::Start();
+    // Same way out as Quit Game in the main menu.
+    legodimensions::updates::CheckAtStartup([] {
+      legodimensions::toypad_app::StopIfStarted();
+      rex::FlushLogging();
+      std::_Exit(0);
+    });
+    legodimensions::toypad_app::StartIfEnabled();
+  }
+
+  // The window closing is where the app must be let go: ReXApp::OnClosing then
+  // hard-exits with std::_Exit, so OnShutdown never runs. This asks nicely; the
+  // job object is the backstop if the game dies without getting here.
+  // The watchdog covers the gap before ReXApp::OnClosing's hard-exit. That
+  // hard-exit exists precisely because subsystem teardown can deadlock, but the
+  // window layer between "close requested" and OnClosing can wedge too, and
+  // then the process never dies and the player is left killing it by hand.
+  // Give it three seconds and take the same way out.
+  bool OnWindowCloseRequested() override {
+    legodimensions::toypad_app::StopIfStarted();
+    StartShutdownWatchdog();
+    return true;
+  }
+
+  // Dropping the pipe is what clears the presence; Discord does the rest.
+  void OnShutdown() override {
+#if defined(__linux__)
+    rex::ui::UnregisterBind("bind_toypad");
+    rex::input::InputSystem::SetHostGamepadShortcut(0);
+    toypad_menu_.reset();
+#endif
+    legodimensions::discord::Stop();
+    legodimensions::toypad_app::StopIfStarted();
+    // Drops the freeze thread before the guest memory it writes into goes away.
+    legodimensions::cheats::Shutdown();
+  }
+
+  // The SDK inherits xenia's green ImGui theme; both hooks exist so a game can
+  // restyle the overlays without forking the shared UI code.
+  void OnConfigureStyle(ImGuiStyle& imgui_style, rex::ui::Style& ui_style) override {
+    legodimensions::ui::ConfigureStyle(imgui_style, ui_style);
+    legodimensions::ui::ConfigureSettings();
+  }
+
+  void OnConfigureFonts(ImFontAtlas* atlas) override {
+    legodimensions::ui::ConfigureFonts(atlas);
+  }
+
+  // Runs before the runtime is built, which is the only point where the update
+  // folder can still be swapped for the modded copy.
+  void OnConfigurePaths(rex::PathConfig& paths) override {
+    legodimensions::updates::RelocateMovedInstall(paths);
+    legodimensions::mods::ResolveUpdateRoot(paths);
+  }
+
+  // F8 mirrors how the SDK toggles its own overlays: the bind owns the dialog
+  // and destroying it closes the menu.
+  void OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) override {
+    rex::ui::RegisterBind("bind_mods", "F8", "Toggle mod menu", [this, drawer] {
+      if (mod_menu_) {
+        mod_menu_.reset();
+      } else {
+        mod_menu_ = legodimensions::mods::CreateMenu(drawer);
+      }
+    });
+    // DEL opens the cheat menu. Only the dialog is thrown away on close - the
+    // scanner and any frozen values live on in the engine behind it.
+    rex::ui::RegisterBind("bind_cheats", "Delete", "Toggle cheat menu", [this, drawer] {
+      if (cheat_menu_) {
+        cheat_menu_.reset();
+      } else {
+        cheat_menu_ = legodimensions::cheats::CreateMenu(drawer);
+      }
+    });
+#if defined(__linux__)
+    rex::ui::RegisterBind("bind_toypad", "F2", "Toggle Toy Pad", [this, drawer] {
+      ToggleToyPad(drawer);
+    });
+#endif
+    // Credits and Quit Game in the main menu. Always up; it draws only when
+    // one of the two entries is picked.
+    legodimensions::main_menu::Host host;
+    // The game keeps running under the prompt; only its input is withheld.
+    // Suspending its threads crashed 0.1.21 for players: a thread frozen
+    // inside the input system's own device refresh, and this overlay polling
+    // the same unlocked state from the UI thread.
+    host.set_paused = [this](bool paused) {
+      menu_input_blocked_ = paused;
+      rex::input::InputSystem::SetGuestInputBlocked(paused || toypad_visible_);
+    };
+    host.pad_buttons = []() -> uint16_t { return rex::input::InputSystem::HeldButtons(); };
+    host.quit = [] {
+      legodimensions::toypad_app::StopIfStarted();
+      rex::FlushLogging();
+      std::_Exit(0);
+    };
+    // The cursor is only for the overlays: hidden over the game in a window
+    // and in fullscreen alike, shown while any menu is open.
+    host.on_frame = [this, drawer](bool prompt_open) {
+#if defined(__linux__)
+      const uint16_t mask = legodimensions::toypad::GamepadButtonMask();
+      const bool held = mask && (rex::input::InputSystem::HeldPhysicalButtons() & mask) == mask;
+      if (mask != toypad_gamepad_mask_) {
+        toypad_gamepad_mask_ = mask;
+        rex::input::InputSystem::SetHostGamepadShortcut(mask);
+      } else if (held && !toypad_button_held_ && !prompt_open) {
+        ToggleToyPad(drawer);
+      }
+      toypad_button_held_ = held;
+#endif
+      auto* win = window();
+      if (!win) {
+        return;
+      }
+      const bool menu_open = prompt_open || AnyOverlayOpen() || mod_menu_ || cheat_menu_ || toypad_visible_;
+      win->SetCursorVisibility(menu_open ? rex::ui::Window::CursorVisibility::kVisible
+                                         : rex::ui::Window::CursorVisibility::kHidden);
+    };
+    main_menu_ = legodimensions::main_menu::CreateOverlay(drawer, std::move(host));
+  }
+
+ private:
+#if defined(__linux__)
+  void ToggleToyPad(rex::ui::ImGuiDrawer* drawer) {
+    toypad_visible_ = !toypad_visible_;
+    if (!toypad_menu_) {
+      auto* input = runtime() ? dynamic_cast<rex::input::InputSystem*>(runtime()->input_system())
+                              : nullptr;
+      auto* portal = input ? dynamic_cast<rex::input::EmulatedToypad*>(input->GetPortal()) : nullptr;
+      toypad_menu_ = legodimensions::toypad::CreateOverlay(drawer, immediate_drawer(), portal,
+                                                          user_data_root() / "toypad-tokens",
+                                                          toypad_visible_,
+                                                          [this, drawer] { ToggleToyPad(drawer); });
+    }
+    rex::input::InputSystem::SetGuestInputBlocked(menu_input_blocked_ || toypad_visible_);
+    REXLOG_INFO("Toy Pad overlay {}", toypad_visible_ ? "opened" : "closed");
+  }
+#endif
+  // Last-resort exit if the close path wedges. Detached on purpose: if the
+  // process gets where it is going first, _Exit takes this thread with it.
+  static void StartShutdownWatchdog() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+      std::thread([] {
+        std::this_thread::sleep_for(std::chrono::seconds(3));
+        REXLOG_WARN("Shutdown wedged past the close request; hard-exiting.");
+        rex::FlushLogging();
+        std::_Exit(0);
+      }).detach();
+    });
+  }
+
+  std::unique_ptr<rex::ui::ImGuiDialog> mod_menu_;
+  std::unique_ptr<rex::ui::ImGuiDialog> cheat_menu_;
+  std::unique_ptr<rex::ui::ImGuiDialog> main_menu_;
+  bool menu_input_blocked_ = false;
+  bool toypad_visible_ = false;
+  uint16_t toypad_gamepad_mask_ = 0;
+  bool toypad_button_held_ = false;
+  std::unique_ptr<rex::ui::ImGuiDialog> toypad_menu_;
+  std::shared_ptr<const legodimensions::achievements::AchievementCatalog> achievement_catalog_;
+  std::shared_ptr<legodimensions::achievements::AchievementSave> achievement_save_;
+
+ public:
+  // Override virtual hooks for customization:
+  // FSR 2/3 run on synthesized depth and motion and smear busy scenes (the
+  // Endless Sea of Possibilities report); people picked them and filed bugs.
+  // Hidden from F4, and an install that already has one gets FSR 1 instead.
+  // Here because the config is loaded but the presenter is not built yet.
+  void OnPostInitLogging() override {
+    const std::string effect = REXCVAR_GET(present_effect);
+    if (effect == "fsr2" || effect == "fsr3") {
+      rex::cvar::SetFlagByName("present_effect", "fsr");
+      REXLOG_INFO("present_effect={} is no longer offered; using fsr", effect);
+    }
+    // Batched memexport readback put stale GPU data back over what the game
+    // wrote since (exploded geometry on Endless Sea of Possibilities). Locked
+    // off, whatever an older install wrote into the config.
+    rex::cvar::SetFlagByName("readback_memexport_batched", "false");
+    // On-demand readback (0.1.26) tore the Simpsons world geometry; it stays
+    // off by default (SDK default + installer), but is no longer locked here so
+    // the pre-draw sync fix (2026-10-04) can be tested from the config.
+  }
+  // void OnPreSetup(rex::RuntimeConfig& config) override {}
+  // void OnLoadXexImage(std::string& xex_image) override {}
+  // void OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) override {}
+  // void OnConfigurePaths(rex::PathConfig& paths) override {}
+};

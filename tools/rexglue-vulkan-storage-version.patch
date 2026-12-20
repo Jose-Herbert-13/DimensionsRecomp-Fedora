@@ -1,0 +1,15 @@
+Invalidate cached Vulkan pipelines when either format version changes.
+
+Backport ReXGlue d51ef9c3813206875747c6fa7269594e742bb276.
+
+--- a/src/graphics/vulkan/pipeline_cache.cpp
++++ b/src/graphics/vulkan/pipeline_cache.cpp
+@@ -452,7 +452,7 @@
+   const uint32_t pipeline_storage_magic = 0x53504558;
+   const uint32_t pipeline_storage_magic_api = edram_fragment_shader_interlock ? 1u : 0u;
+   const uint32_t pipeline_storage_version_swapped = rex::byte_swap(
+-      std::max(PipelineDescription::kVersion, SpirvShaderTranslator::Modification::kVersion));
++      PipelineDescription::kVersion + SpirvShaderTranslator::Modification::kVersion);
+   struct {
+     uint32_t magic;
+     uint32_t magic_api;

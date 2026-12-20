@@ -1,0 +1,201 @@
+Backport ReXGlue 469b8c82e7ddad51b652136392d82b437e51648d and
+36cd208e90a61c5468907deb7d42f24c3463589d to the pinned SDK.
+
+--- a/src/graphics/util/draw.cpp
++++ b/src/graphics/util/draw.cpp
+@@ -369,21 +369,19 @@
+     for (uint32_t i = 0; i < 2; ++i) {
+       // With resolution scaling, do all viewport XY scissoring in guest pixels
+       // if fractional and for the half-pixel offset - we treat guest pixels as
+-      // a whole, and also the half-pixel offset would be irreversible in guest
+-      // vertices if we did flooring in host pixels. Instead of flooring, also
+-      // doing truncation for simplicity - since maxing with 0 is done anyway
+-      // (we only return viewports in the positive quarter-plane).
++      // a whole. Keep negative guest window offsets in the snapped viewport.
+       uint32_t axis_resolution_scale = i ? draw_resolution_scale_y : draw_resolution_scale_x;
+       float offset_axis = offset_base_xy[i] + offset_add_xy[i];
+       float scale_axis = scale_xy[i];
+       float scale_axis_abs = std::abs(scale_xy[i]);
+       float axis_max_unscaled_float = float(xy_max_unscaled[i]);
+-      uint32_t axis_0_int =
+-          uint32_t(rex::clamp_float(offset_axis - scale_axis_abs, 0.0f, axis_max_unscaled_float));
+-      uint32_t axis_1_int =
+-          uint32_t(rex::clamp_float(offset_axis + scale_axis_abs, 0.0f, axis_max_unscaled_float));
+-      uint32_t axis_extent_int = axis_1_int - axis_0_int;
+-      viewport_info_out.xy_offset[i] = axis_0_int * axis_resolution_scale;
++      const int32_t axis_1_int = int32_t(std::floor(
++          rex::clamp_float(offset_axis + scale_axis_abs, 0.0f, axis_max_unscaled_float)));
++      const int32_t axis_0_int = int32_t(std::floor(rex::clamp_float(
++          offset_axis - scale_axis_abs, float(axis_1_int) - axis_max_unscaled_float,
++          axis_max_unscaled_float)));
++      const uint32_t axis_extent_int = axis_1_int > 0 ? uint32_t(axis_1_int - axis_0_int) : 0;
++      viewport_info_out.xy_offset[i] = axis_0_int * int32_t(axis_resolution_scale);
+       viewport_info_out.xy_extent[i] = axis_extent_int * axis_resolution_scale;
+       float ndc_scale_axis;
+       float ndc_offset_axis;
+@@ -963,38 +961,43 @@
+     uint32_t dest_base_relative_y_mask = (UINT32_C(1) << xenos::GetTextureTiledYBaseGranularityLog2(
+                                               bool(rb_copy_dest_info.copy_dest_array), bpp_log2)) -
+                                          1;
++    uint32_t dest_address_base = rb_copy_dest_base;
++    uint32_t dest_x0 = uint32_t(x0);
++    const uint32_t dest_y0 = uint32_t(y0);
++    if (!rb_copy_dest_info.copy_dest_array) {
++      // A 2D resolve base can point to a later macro tile in the first aligned page.
++      const uint32_t macro_tile_size_log2 = 2 * xenos::kTextureTileWidthHeightLog2 + bpp_log2;
++      const uint32_t macro_tile_index =
++          (rb_copy_dest_base & (xenos::kTextureSubresourceAlignmentBytes - 1)) >> macro_tile_size_log2;
++      dest_address_base -= macro_tile_index << macro_tile_size_log2;
++      dest_x0 += macro_tile_index << xenos::kTextureTileWidthHeightLog2;
++    }
++    const uint32_t dest_x1 = dest_x0 + uint32_t(x1 - x0);
++    const uint32_t dest_y1 = dest_y0 + uint32_t(y1 - y0);
+     info_out.copy_dest_coordinate_info.offset_x_div_8 =
+-        (uint32_t(x0) & dest_base_relative_x_mask) >> xenos::kResolveAlignmentPixelsLog2;
++        (dest_x0 & dest_base_relative_x_mask) >> xenos::kResolveAlignmentPixelsLog2;
+     info_out.copy_dest_coordinate_info.offset_y_div_8 =
+-        (uint32_t(y0) & dest_base_relative_y_mask) >> xenos::kResolveAlignmentPixelsLog2;
+-    uint32_t dest_base_x = uint32_t(x0) & ~dest_base_relative_x_mask;
+-    uint32_t dest_base_y = uint32_t(y0) & ~dest_base_relative_y_mask;
++        (dest_y0 & dest_base_relative_y_mask) >> xenos::kResolveAlignmentPixelsLog2;
++    const uint32_t dest_base_x = dest_x0 & ~dest_base_relative_x_mask;
++    const uint32_t dest_base_y = dest_y0 & ~dest_base_relative_y_mask;
+     if (rb_copy_dest_info.copy_dest_array) {
+-      // The base pointer is already adjusted to the Z / 8 (copy_dest_slice is
+-      // 3-bit).
+-      copy_dest_base_adjusted += texture_util::GetTiledOffset3D(
++      // The base pointer is already adjusted to Z / 8 (copy_dest_slice is 3-bit).
++      copy_dest_base_adjusted = dest_address_base + texture_util::GetTiledOffset3D(
+           int32_t(dest_base_x), int32_t(dest_base_y), 0, rb_copy_dest_pitch.copy_dest_pitch,
+           rb_copy_dest_pitch.copy_dest_height, bpp_log2);
+-      copy_dest_extent_start =
+-          rb_copy_dest_base + texture_util::GetTiledAddressLowerBound3D(
+-                                  uint32_t(x0), uint32_t(y0), rb_copy_dest_info.copy_dest_slice,
+-                                  rb_copy_dest_pitch.copy_dest_pitch,
+-                                  rb_copy_dest_pitch.copy_dest_height, bpp_log2);
+-      copy_dest_extent_end =
+-          rb_copy_dest_base + texture_util::GetTiledAddressUpperBound3D(
+-                                  uint32_t(x1), uint32_t(y1), rb_copy_dest_info.copy_dest_slice + 1,
+-                                  rb_copy_dest_pitch.copy_dest_pitch,
+-                                  rb_copy_dest_pitch.copy_dest_height, bpp_log2);
++      copy_dest_extent_start = dest_address_base + texture_util::GetTiledAddressLowerBound3D(
++          dest_x0, dest_y0, rb_copy_dest_info.copy_dest_slice, rb_copy_dest_pitch.copy_dest_pitch,
++          rb_copy_dest_pitch.copy_dest_height, bpp_log2);
++      copy_dest_extent_end = dest_address_base + texture_util::GetTiledAddressUpperBound3D(
++          dest_x1, dest_y1, rb_copy_dest_info.copy_dest_slice + 1, rb_copy_dest_pitch.copy_dest_pitch,
++          rb_copy_dest_pitch.copy_dest_height, bpp_log2);
+     } else {
+-      copy_dest_base_adjusted += texture_util::GetTiledOffset2D(
++      copy_dest_base_adjusted = dest_address_base + texture_util::GetTiledOffset2D(
+           int32_t(dest_base_x), int32_t(dest_base_y), rb_copy_dest_pitch.copy_dest_pitch, bpp_log2);
+-      copy_dest_extent_start =
+-          rb_copy_dest_base +
+-          texture_util::GetTiledAddressLowerBound2D(uint32_t(x0), uint32_t(y0),
+-                                                    rb_copy_dest_pitch.copy_dest_pitch, bpp_log2);
+-      copy_dest_extent_end = rb_copy_dest_base + texture_util::GetTiledAddressUpperBound2D(
+-                                                     uint32_t(x1), uint32_t(y1),
+-                                                     rb_copy_dest_pitch.copy_dest_pitch, bpp_log2);
++      copy_dest_extent_start = dest_address_base + texture_util::GetTiledAddressLowerBound2D(
++          dest_x0, dest_y0, rb_copy_dest_pitch.copy_dest_pitch, bpp_log2);
++      copy_dest_extent_end = dest_address_base + texture_util::GetTiledAddressUpperBound2D(
++          dest_x1, dest_y1, rb_copy_dest_pitch.copy_dest_pitch, bpp_log2);
+     }
+   } else {
+     REXGPU_ERROR("Tried to resolve to format {}, which is not a ColorFormat",
+--- a/include/rex/graphics/util/draw.h
++++ b/include/rex/graphics/util/draw.h
+@@ -258,7 +258,7 @@
+   // always bigger than maxViewportDimensions. All fractional offsetting,
+   // including the half-pixel offset, and cropping are handled via ndc_scale and
+   // ndc_offset.
+-  uint32_t xy_offset[2];
++  int32_t xy_offset[2];
+   // Extent can be zero for an empty viewport - host APIs not supporting empty
+   // viewports need to use an empty scissor rectangle.
+   uint32_t xy_extent[2];
+--- a/include/rex/graphics/shared_memory.h
++++ b/include/rex/graphics/shared_memory.h
+@@ -80,6 +80,10 @@
+   // the range has been fully updated and is usable.
+   bool RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, size_t count);
+   bool RequestRange(uint32_t start, uint32_t length);
++
++  // The caller holds the global GPU write-watch lock across this check and watch registration.
++  bool IsRangeValid(const std::unique_lock<std::recursive_mutex>& global_lock, uint32_t start,
++                    uint32_t length) const;
+ 
+   // Marks the range and, if not exact_range, potentially its surroundings
+   // (to up to the first GPU-written page, as an access violation exception
+--- a/src/graphics/shared_memory.cpp
++++ b/src/graphics/shared_memory.cpp
+@@ -493,6 +493,32 @@
+   return RequestRanges(&range, 1);
+ }
+ 
++bool SharedMemory::IsRangeValid(const std::unique_lock<std::recursive_mutex>& global_lock,
++                                uint32_t start, uint32_t length) const {
++  assert_true(global_lock.owns_lock());
++  if (length == 0 || start >= kBufferSize) {
++    return true;
++  }
++  length = std::min(length, kBufferSize - start);
++  const uint32_t first_page = start >> page_size_log2_;
++  const uint32_t last_page = (start + length - 1) >> page_size_log2_;
++  const uint32_t first_block = first_page >> 6;
++  const uint32_t last_block = last_page >> 6;
++  for (uint32_t block = first_block; block <= last_block; ++block) {
++    uint64_t expected = UINT64_MAX;
++    if (block == first_block) {
++      expected <<= first_page & 63;
++    }
++    if (block == last_block) {
++      expected &= UINT64_MAX >> (63 - (last_page & 63));
++    }
++    if ((system_page_flags_valid_[block] & expected) != expected) {
++      return false;
++    }
++  }
++  return true;
++}
++
+ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallbackThunk(
+     void* context_ptr, uint32_t physical_address_start, uint32_t length, bool exact_range) {
+   return reinterpret_cast<SharedMemory*>(context_ptr)
+--- a/src/graphics/pipeline/texture/cache.cpp
++++ b/src/graphics/pipeline/texture/cache.cpp
+@@ -697,17 +697,27 @@
+   SharedMemory& shared_memory = texture_cache().shared_memory();
+   if (base_outdated_) {
+     assert_not_zero(GetGuestBaseSize());
+-    base_outdated_ = false;
+-    base_watch_handle_ = shared_memory.WatchMemoryRange(
+-        key().base_page << 12, GetGuestBaseSize(), TextureCache::WatchCallback, this, nullptr, 0);
+-    outdated_mask_.fetch_and(~kOutdatedBitBase, std::memory_order_release);
++    const uint32_t start = key().base_page << 12;
++    if (shared_memory.IsRangeValid(global_lock, start, GetGuestBaseSize())) {
++      base_outdated_ = false;
++      base_watch_handle_ = shared_memory.WatchMemoryRange(
++          start, GetGuestBaseSize(), TextureCache::WatchCallback, this, nullptr, 0);
++      outdated_mask_.fetch_and(~kOutdatedBitBase, std::memory_order_release);
++    } else {
++      texture_cache().texture_became_outdated_.store(true, std::memory_order_release);
++    }
+   }
+   if (mips_outdated_) {
+     assert_not_zero(GetGuestMipsSize());
+-    mips_outdated_ = false;
+-    mips_watch_handle_ = shared_memory.WatchMemoryRange(
+-        key().mip_page << 12, GetGuestMipsSize(), TextureCache::WatchCallback, this, nullptr, 1);
+-    outdated_mask_.fetch_and(~kOutdatedBitMips, std::memory_order_release);
++    const uint32_t start = key().mip_page << 12;
++    if (shared_memory.IsRangeValid(global_lock, start, GetGuestMipsSize())) {
++      mips_outdated_ = false;
++      mips_watch_handle_ = shared_memory.WatchMemoryRange(
++          start, GetGuestMipsSize(), TextureCache::WatchCallback, this, nullptr, 1);
++      outdated_mask_.fetch_and(~kOutdatedBitMips, std::memory_order_release);
++    } else {
++      texture_cache().texture_became_outdated_.store(true, std::memory_order_release);
++    }
+   }
+ }
+ 

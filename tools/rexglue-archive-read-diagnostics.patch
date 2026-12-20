@@ -1,0 +1,108 @@
+--- a/src/kernel/xboxkrnl/xboxkrnl_io.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_io.cpp
+@@ -207,6 +207,26 @@
+                             open_options);
+ }
+ 
++namespace {
++
++bool TraceArchiveRead(const XFile& file) {
++  std::string_view filter = REXCVAR_GET(trace_file_reads);
++  while (!filter.empty()) {
++    const size_t comma = filter.find(',');
++    const auto token = filter.substr(0, comma);
++    if (!token.empty() && std::string_view(file.path()).find(token) != std::string_view::npos) {
++      return true;
++    }
++    if (comma == std::string_view::npos) {
++      break;
++    }
++    filter.remove_prefix(comma + 1);
++  }
++  return false;
++}
++
++}  // namespace
++
+ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, mapped_void apc_routine_ptr,
+                      mapped_void apc_context, ppc_ptr_t<X_IO_STATUS_BLOCK> io_status_block,
+                      mapped_void buffer, u32 buffer_length, mapped_u64 byte_offset_ptr) {
+@@ -233,21 +253,11 @@
+   }
+ 
+   if (XSUCCEEDED(result)) {
+-    const std::string& read_filter = REXCVAR_GET(trace_file_reads);
+-    if (!read_filter.empty()) {
+-      const std::string& path = file->path();
+-      size_t at = 0;
+-      while (at <= read_filter.size()) {
+-        size_t comma = read_filter.find(',', at);
+-        if (comma == std::string::npos) comma = read_filter.size();
+-        std::string token = read_filter.substr(at, comma - at);
+-        if (!token.empty() && path.find(token) != std::string::npos) {
+-          REXKRNL_INFO("[NtReadFile] {} offset={:#x} len={:#x}", path,
+-                       byte_offset_ptr ? byte_offset : file->position(), (uint32_t)buffer_length);
+-          break;
+-        }
+-        at = comma + 1;
+-      }
++    const bool trace_read = TraceArchiveRead(*file);
++    if (trace_read) {
++      REXKRNL_INFO("[NtReadFile] {} offset={:#x} len={:#x}", file->path(),
++                   byte_offset_ptr ? byte_offset : file->position(),
++                   uint32_t(buffer_length));
+     }
+     if (true || file->is_synchronous()) {
+       // Synchronous.
+@@ -256,6 +266,10 @@
+                                     byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : -1,
+                                     &bytes_read, apc_context.guest_address(),
+                                     io_status_block.as<X_IO_STATUS_BLOCK*>());
++      if (trace_read) {
++        REXKRNL_INFO("[NtReadFile completed] {} status={:#x} bytes={:#x} event={:#x}",
++                     file->path(), result, bytes_read, uint32_t(event_handle));
++      }
+ 
+       // Queue the APC callback. It must be delivered via the APC mechanism even
+       // though were are completing immediately.
+@@ -349,24 +363,11 @@
+   }
+ 
+   if (XSUCCEEDED(result)) {
+-    // Archives come through here, not NtReadFile - same trace_file_reads filter.
+-    const std::string& read_filter = REXCVAR_GET(trace_file_reads);
+-    if (!read_filter.empty()) {
+-      const std::string& path = file->path();
+-      size_t at = 0;
+-      while (at <= read_filter.size()) {
+-        size_t comma = read_filter.find(',', at);
+-        if (comma == std::string::npos) comma = read_filter.size();
+-        std::string token = read_filter.substr(at, comma - at);
+-        if (!token.empty() && path.find(token) != std::string::npos) {
+-          REXKRNL_INFO("[NtReadFileScatter] {} offset={:#x} len={:#x}", path,
+-                       byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr)
+-                                       : file->position(),
+-                       (uint32_t)length);
+-          break;
+-        }
+-        at = comma + 1;
+-      }
++    const bool trace_read = TraceArchiveRead(*file);
++    if (trace_read) {
++      REXKRNL_INFO("[NtReadFileScatter] {} offset={:#x} len={:#x}", file->path(),
++                   byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : file->position(),
++                   uint32_t(length));
+     }
+     if (true || file->is_synchronous()) {
+       // Synchronous.
+@@ -375,6 +376,10 @@
+                                  byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : -1,
+                                  &bytes_read, apc_context.guest_address(),
+                                  io_status_block.as<X_IO_STATUS_BLOCK*>());
++      if (trace_read) {
++        REXKRNL_INFO("[NtReadFileScatter completed] {} status={:#x} bytes={:#x} event={:#x}",
++                     file->path(), result, bytes_read, uint32_t(event_handle));
++      }
+ 
+       // Queue the APC callback. It must be delivered via the APC mechanism even
+       // though were are completing immediately.

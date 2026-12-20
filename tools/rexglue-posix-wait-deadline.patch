@@ -1,0 +1,49 @@
+--- a/src/core/threading_posix.cpp
++++ b/src/core/threading_posix.cpp
+@@ -13,8 +13,9 @@
+ 
+ #include <signal.h>
+ 
++#include <algorithm>
++#include <array>
+ #include <atomic>
+-#include <array>
+ #include <cerrno>
+ #include <cstddef>
+ #include <ctime>
+@@ -369,6 +370,10 @@
+ 
+       if (!all_locked) {
+         locks.clear();
++        // Contention must not bypass a finite deadline, including a zero-time poll.
++        if (std::chrono::steady_clock::now() >= end_time) {
++          return {WaitResult::kTimeout, 0};
++        }
+         std::this_thread::yield();
+         continue;
+       }
+@@ -1217,6 +1222,10 @@
+ std::pair<WaitResult, size_t> WaitMultiple(WaitHandle* wait_handles[], size_t wait_handle_count,
+                                            bool wait_all, bool is_alertable,
+                                            std::chrono::milliseconds timeout) {
++  if (!wait_handle_count) {
++    return {WaitResult::kFailed, 0};
++  }
++
+   std::vector<PosixConditionBase*> conditions;
+   conditions.reserve(wait_handle_count);
+   for (size_t i = 0u; i < wait_handle_count; ++i) {
+@@ -1224,7 +1233,12 @@
+     if (handle == nullptr) {
+       return std::make_pair(WaitResult::kFailed, 0);
+     }
+-    conditions.push_back(&handle->condition());
++    auto* condition = &handle->condition();
++    // Two aliases for the same handle would try to lock the same mutex twice.
++    if (std::find(conditions.begin(), conditions.end(), condition) != conditions.end()) {
++      return {WaitResult::kFailed, 0};
++    }
++    conditions.push_back(condition);
+   }
+   if (!is_alertable) {
+     return PosixConditionBase::WaitMultiple(std::move(conditions), wait_all, timeout);

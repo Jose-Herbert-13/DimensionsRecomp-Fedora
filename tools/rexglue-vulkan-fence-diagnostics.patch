@@ -1,0 +1,33 @@
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -5038,13 +5038,26 @@
+     // defined by vkQueueSubmit additionally include in the first
+     // synchronization scope all commands that occur earlier in submission
+     // order."
+-    VkResult wait_result =
+-        dfn.vkWaitForFences(device, uint32_t(await_submission - submission_completed_),
+-                            submissions_in_flight_fences_.data(), VK_TRUE, UINT64_MAX);
++    const uint32_t fence_count = uint32_t(await_submission - submission_completed_);
++    constexpr uint64_t kDiagnosticIntervalNs = 5'000'000'000;
++    VkResult wait_result;
++    uint64_t waited_seconds = 0;
++    do {
++      wait_result = dfn.vkWaitForFences(device, fence_count, submissions_in_flight_fences_.data(),
++                                        VK_TRUE, kDiagnosticIntervalNs);
++      if (wait_result == VK_TIMEOUT) {
++        waited_seconds += kDiagnosticIntervalNs / 1'000'000'000;
++        // Resources covered by these fences must remain alive while the GPU is working.
++        REXGPU_WARN("Vulkan fence wait: submission {} still pending after {}s "
++                    "(last completed {}, {} in-flight fences)",
++                    await_submission, waited_seconds, submission_completed_, fence_count);
++      }
++    } while (wait_result == VK_TIMEOUT);
+     if (wait_result == VK_SUCCESS) {
+       fences_awaited += await_submission - submission_completed_;
+     } else {
+-      REXGPU_ERROR("Failed to await submission completion Vulkan fences");
++      REXGPU_ERROR("Vulkan fence wait failed for submission {}: VkResult {}",
++                   await_submission, static_cast<int>(wait_result));
+       if (wait_result == VK_ERROR_DEVICE_LOST) {
+         device_lost_ = true;
+       }

@@ -1,0 +1,49 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- A headless front end for the existing ModEngine. The mod manager itself
+       is WinForms and can only apply mods through its window; the ReXGlue build
+       needs to do it from a script, so the engine sources are compiled straight
+       into this console app rather than duplicated. -->
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>modcli</AssemblyName>
+    <RootNamespace>DimensionsModManager</RootNamespace>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ModEngineSourceDir Condition="'$(ModEngineSourceDir)' == ''">$(MSBuildProjectDirectory)/../DimensionsModManager</ModEngineSourceDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="Program.cs" />
+    <Compile Include="$(ModEngineSourceDir)/Dflt.cs" />
+    <!-- Connor's BrickVault, vendored: the archive writer behind `modcli build`.
+         See DimensionsModManager\thirdparty\BrickVault\NOTICE.md. -->
+    <Compile Include="$(ModEngineSourceDir)/thirdparty/BrickVault/**/*.cs" />
+    <ModEngineFile Include="ModEngine.cs;ModInfo.cs;DatArchive.cs" />
+  </ItemGroup>
+
+  <ItemGroup Condition="!$([MSBuild]::IsOSPlatform('Linux'))">
+    <Compile Include="@(ModEngineFile->'$(ModEngineSourceDir)/%(Identity)')" />
+  </ItemGroup>
+
+  <!-- Apply the Linux host-path changes to a build copy of the pinned engine. -->
+  <Target Name="PrepareLinuxModEngine" BeforeTargets="CoreCompile"
+          Condition="$([MSBuild]::IsOSPlatform('Linux'))">
+    <PropertyGroup>
+      <PatchedModEngineDir>$(IntermediateOutputPath)mod-engine</PatchedModEngineDir>
+    </PropertyGroup>
+    <MakeDir Directories="$(PatchedModEngineDir)" />
+    <Copy SourceFiles="@(ModEngineFile->'$(ModEngineSourceDir)/%(Identity)')"
+          DestinationFolder="$(PatchedModEngineDir)" />
+    <Exec WorkingDirectory="$(PatchedModEngineDir)"
+          Command="patch --batch --forward --fuzz=0 -p1 -i &quot;$(MSBuildProjectDirectory)/mod-engine-linux.patch&quot;" />
+    <ItemGroup>
+      <Compile Include="CaseInsensitivePath.cs;@(ModEngineFile->'$(PatchedModEngineDir)/%(Identity)')" />
+    </ItemGroup>
+  </Target>
+
+</Project>

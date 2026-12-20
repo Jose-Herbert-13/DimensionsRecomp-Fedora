@@ -1,0 +1,57 @@
+End Vulkan occlusion queries once, outside a render pass, and synchronize the results.
+
+Backport ReXGlue 73b58e17a7efa409dd7fa051831003b818b1d170 and
+944e3a1a21cecbef12293e7ac58006818d1a4329 to the pinned SDK.
+
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -4823,13 +4823,17 @@
+ 
+ void VulkanCommandProcessor::DisableHostOcclusionQueries() {
+   if (active_occlusion_query_.valid && occlusion_query_pool_ != VK_NULL_HANDLE) {
++    const uint32_t host_index = active_occlusion_query_.host_index;
++    // EndSubmission must not end the same query again.
++    active_occlusion_query_ = {};
+     if (BeginSubmission(true)) {
+-      deferred_command_buffer_.CmdVkEndQuery(occlusion_query_pool_,
+-                                             active_occlusion_query_.host_index);
++      EndRenderPass();
++      deferred_command_buffer_.CmdVkEndQuery(occlusion_query_pool_, host_index);
+       EndSubmission(false);
+     }
+-  }
+-  active_occlusion_query_ = {};
++  } else {
++    active_occlusion_query_ = {};
++  }
+   occlusion_query_cursor_ = 0;
+   occlusion_query_resources_available_ = false;
+ }
+@@ -4887,6 +4891,10 @@
+                                            occlusion_query_readback_buffer_,
+                                            sizeof(uint64_t) * host_index, sizeof(uint64_t),
+                                            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
++  PushBufferMemoryBarrier(occlusion_query_readback_buffer_, sizeof(uint64_t) * host_index,
++                          sizeof(uint64_t), VK_PIPELINE_STAGE_TRANSFER_BIT,
++                          VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
++                          VK_ACCESS_HOST_READ_BIT);
+ 
+   if (!EndSubmission(false)) {
+     return false;
+@@ -5308,13 +5316,14 @@
+   if (submission_open_) {
+     assert_false(scratch_buffer_used_);
+ 
++    EndRenderPass();
++
++    // The occlusion query began outside a render pass.
+     if (active_occlusion_query_.valid && occlusion_query_pool_ != VK_NULL_HANDLE) {
+       deferred_command_buffer_.CmdVkEndQuery(occlusion_query_pool_,
+                                              active_occlusion_query_.host_index);
+       active_occlusion_query_ = {};
+     }
+-
+-    EndRenderPass();
+ 
+     pipeline_cache_->EndSubmission();
+ 

@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <NuGetAudit>false</NuGetAudit>
+    <InstallerSources Condition="'$(InstallerSources)' == ''">$(MSBuildProjectDirectory)/../../rexlego-installer</InstallerSources>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(InstallerSources)/StfsPackage.cs" Link="StfsPackage.cs" />
+    <Compile Include="$(InstallerSources)/Xex2Info.cs" Link="Xex2Info.cs" />
+    <Compile Include="$(InstallerSources)/KnownGame.cs" Link="KnownGame.cs" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,705 @@
+#!/usr/bin/env python3
+"""Build and launch Dimensions Recompiled from local Xbox 360 game data."""
+
+import argparse
+from contextlib import ExitStack, contextmanager
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+from zipfile import BadZipFile
+
+from tools.launcher_media import DiscImage, xex_identity
+from tools.launcher_update import complete as has_official_update, ensure_official_update
+
+ROOT = Path(__file__).resolve().parent
+APP = "dimensions-recompiled"
+MOD = "LegoDimensions-PTBR-Complemento"
+COMMUNITY = ROOT / "temp_mod/LegoDimensions-PTBR/datfiles/PATCH/STUFF/TEXT/TEXT.CSV"
+SDK = "ee34f28f9e886c3bff2ea8f9ea83f48aff497e58"
+MODLOADER = "3bc05294af3eeb0ad03e1b541e9e0d83d9b4b0b5"
+TU23_HASH = "a5169f508036d024312537d3ce64c07bf0680a87d9e0a282ff80461cf4a646a9"
+DISC_IDENTITY = (0x5752084B, 0x72B1DD2A)
+DISC_REQUIRED = (
+    "Default.xex", "GAME.DAT", "GAME.HDR",
+    *(f"GAME{number}.{extension}" for number in range(5) for extension in ("DAT", "HDR")),
+    *(f"INSTALL0_{suffix}.{extension}" for suffix in ("", "0", "1") for extension in ("DAT", "HDR")),
+)
+SDK_MODULES = """cli11 libmspack FFmpeg tomlplusplus simde xxHash spdlog fmt utfcpp imgui sdl3
+                 vulkan-headers vulkan-memory-allocator spirv-headers spirv-tools glslang
+                 inja o1heap""".split()
+VULKAN_COMPATIBILITY_KEYS = (
+    "gpu_allow_invalid_fetch_constants", "clear_memory_page_state",
+    "execute_unclipped_draw_vs_on_cpu", "primitive_processor_cache_min_indices",
+    "non_seamless_cube_map", "readback_memexport_fast",
+    "vulkan_prefer_present_mode_mailbox", "vulkan_async_skip_incomplete_frames",
+)
+PACKAGES = """git cmake ninja-build clang gcc-c++ pkgconf-pkg-config libX11-devel libxcb-devel
+              libXext-devel libXcursor-devel libXi-devel libXrandr-devel libXfixes-devel
+              libXScrnSaver-devel libxkbcommon-devel wayland-devel wayland-protocols-devel
+              alsa-lib-devel pulseaudio-libs-devel pipewire-devel dbus-devel systemd-devel
+              vulkan-loader json-devel fontconfig-devel libpng-devel python3-pillow google-noto-sans-vf-fonts
+              dotnet-sdk-8.0 patch""".split()
+
+
+class SetupError(Exception):
+    pass
+
+
+def say(message):
+    print(message, flush=True)
+
+
+def run(*args, cwd=None, capture=False, log=None, env=None):
+    command = [str(arg) for arg in args]
+    if log is None:
+        return subprocess.run(command, cwd=cwd, env=env, check=True, text=True,
+                              capture_output=capture).stdout
+    say(f"› {shlex.join(command)}")
+    with log.open("a", encoding="utf-8") as output:
+        print(shlex.join(command), file=output, flush=True)
+        with subprocess.Popen(command, cwd=cwd, env=env, text=True, errors="replace",
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
+            lines = [] if capture else None
+            last_line = ""
+            for line in process.stdout:
+                output.write(line)
+                output.flush()
+                print(line, end="", flush=True)
+                if lines is not None:
+                    lines.append(line)
+                if line.strip():
+                    last_line = line.strip()
+            if process.wait():
+                raise SetupError(f"{Path(command[0]).name} terminou com código {process.returncode}. "
+                                 f"{last_line[:200]}")
+    return "".join(lines) if lines is not None else None
+
+
+def write_text(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                     delete=False) as temporary:
+        temporary.write(value)
+    Path(temporary.name).replace(path)
+
+
+def quote(value):
+    # JSON string escapes are also valid TOML for the paths used here.
+    return json.dumps(str(value), ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
+def gui():
+    return bool((os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")) and shutil.which("zenity"))
+
+
+@contextmanager
+def install_progress(enabled, log):
+    if not enabled or not gui():
+        yield
+        return
+    process = subprocess.Popen(
+        ["zenity", "--progress", "--pulsate", "--no-cancel", "--auto-close",
+         "--title=Preparando Dimensions", "--no-markup",
+         f"--text=A instalação ou atualização pode demorar. Consulte {log} para ver os detalhes."],
+        stdin=subprocess.PIPE, text=True)
+    try:
+        yield
+    finally:
+        try:
+            process.communicate("100\n", timeout=3)
+        except subprocess.TimeoutExpired:
+            process.terminate()
+            process.communicate()
+
+
+def choose_source(message):
+    if gui():
+        kind = subprocess.run(["zenity", "--list", f"--title={message}", "--column=Origem",
+                               "Arquivo", "Pasta extraída"], text=True, capture_output=True)
+        if kind.returncode == 1:
+            raise KeyboardInterrupt
+        options = ["--directory"] if kind.stdout.strip() == "Pasta extraída" else []
+        result = subprocess.run(["zenity", "--file-selection", f"--title={message}", *options],
+                                text=True, stdout=subprocess.PIPE)
+        if result.returncode == 1:
+            raise KeyboardInterrupt
+        if result.returncode == 0 and result.stdout.strip():
+            return Path(result.stdout.rstrip("\n"))
+    if not sys.stdin.isatty():
+        raise SetupError(f"{message}. Informe o caminho com --disco ou --tu23.")
+    value = input(f"{message}\nCaminho do arquivo ou da pasta: ").strip()
+    if not value:
+        raise KeyboardInterrupt
+    return Path(value)
+
+
+def input_source(override, saved, message, cached=None):
+    if override is not None:
+        return locator(override)
+    if saved and (Path(saved).exists() or cached is not None):
+        return locator(saved)
+    return locator(choose_source(message))
+
+
+def named_entries(folder):
+    if not folder.is_dir():
+        raise SetupError(f"Selecione uma pasta extraída: {folder}")
+    entries = {}
+    for path in folder.iterdir():
+        key = path.name.casefold()
+        if key in entries:
+            raise SetupError(f"Nomes ambíguos na pasta {folder}: {entries[key].name} e {path.name}")
+        entries[key] = path
+    return entries
+
+
+def required(files, folder, *names):
+    for name in names:
+        if name.casefold() not in files or not files[name.casefold()].is_file():
+            raise SetupError(f"Arquivo {name} ausente em {folder}.")
+
+
+def disc_identity(path):
+    with path.open("rb") as source:
+        return xex_identity(source, 0, os.fstat(source.fileno()).st_size)
+
+
+def validate_inputs(disc, update):
+    disc_files = named_entries(disc)
+    required(disc_files, disc, *DISC_REQUIRED)
+    if disc_identity(disc_files["default.xex"]) != DISC_IDENTITY:
+        raise SetupError("Default.xex incompatível. Use o disco Xbox 360 com Media ID 72B1DD2A.")
+    update_files = named_entries(update)
+    required(update_files, update, "Default.xexp", "PATCH.DAT", "PATCH.HDR")
+    with update_files["default.xexp"].open("rb") as source:
+        if hashlib.file_digest(source, "sha256").hexdigest() != TU23_HASH:
+            raise SetupError("Default.xexp incompatível. Selecione a pasta do Title Update 23 (TU23).")
+    return disc_files, update_files
+
+
+def media_version(source):
+    if source.is_dir():
+        return None
+    metadata = source.stat()
+    if not source.is_file():
+        raise SetupError(f"Selecione um arquivo normal ou uma pasta: {source}")
+    # Device numbers can change across Btrfs mounts and mount namespaces.
+    identity = (str(source), metadata.st_ino, metadata.st_size,
+                metadata.st_mtime_ns, metadata.st_ctime_ns)
+    return hashlib.sha256(repr(identity).encode()).hexdigest()[:24]
+
+
+def cached_version(data, paths, source_key, kind):
+    version = paths.get(f"{source_key}_version")
+    if (isinstance(version, str) and re.fullmatch(r"[0-9a-f]{24}", version)
+            and (data / "importados" / f"{kind}-{version}").is_dir()):
+        return version
+    return None
+
+
+def source_version(source, saved_path, cached):
+    if str(source) == saved_path and cached and not source.exists():
+        return cached
+    return media_version(source)
+
+
+def unpack_tu23(source, destination, cache, log, *, graphical=False):
+    with source.open("rb") as package:
+        if package.read(4) not in (b"CON ", b"LIVE", b"PIRS"):
+            raise SetupError("Selecione o arquivo STFS do TU23 (CON, LIVE ou PIRS).")
+    if source.stat().st_size > shutil.disk_usage(destination).free:
+        raise SetupError("Falta espaço para extrair o TU23.")
+    packages(graphical=graphical)
+    project = cache / "tu23-source"
+    project.mkdir(parents=True, exist_ok=True)
+    for name in ("Tu23Import.csproj", "Program.cs"):
+        shutil.copy2(ROOT / "tools" / "tu23-import" / name, project)
+    binaries = cache / "tu23-import"
+    run("dotnet", "publish", project / "Tu23Import.csproj", "-c", "Release", "-o", binaries,
+        f"-p:InstallerSources={ROOT / 'rexlego-installer'}", log=log)
+    run(binaries / "Tu23Import", source, destination, log=log)
+
+
+def imported_source(source, version, kind, data, cache, log, *, graphical=False):
+    if version is None:
+        return source
+    imports = data / "importados"
+    imports.mkdir(exist_ok=True)
+    target = imports / f"{kind}-{version}"
+    if target.is_dir():
+        return target
+    with tempfile.TemporaryDirectory(dir=imports, prefix=".extracao-") as directory:
+        destination = Path(directory) / kind
+        destination.mkdir()
+        if kind == "disco":
+            say("Lendo a partição Xbox da ISO.")
+            with source.open("rb") as stream:
+                DiscImage(stream).extract(destination, DISC_REQUIRED, DISC_IDENTITY, say)
+        else:
+            say("Lendo o pacote do Title Update 23.")
+            unpack_tu23(source, destination, cache, log, graphical=graphical)
+        if media_version(source) != version:
+            raise SetupError("O arquivo de origem mudou durante a extração. Tente novamente.")
+        destination.rename(target)
+    return target
+
+
+def stage_inputs(destination, disc, update):
+    disc_root, update_root = destination / "disc", destination / "update"
+    disc_root.mkdir(parents=True, exist_ok=True)
+    update_root.mkdir(exist_ok=True)
+    for stage, entries in ((disc_root, disc), (update_root, update)):
+        for key, original in entries.items():
+            name = key if key in ("default.xex", "default.xexp") else original.name
+            if stage == disc_root and key in ("default.xex", "default.xexp"):
+                continue
+            link = stage / name
+            if not link.is_symlink() and not link.exists():
+                link.symlink_to(original)
+    # Codegen canonicalizes the entrypoint and requires it under game_root.
+    # Stage the executable and its TU sidecar as files, not external symlinks.
+    with tempfile.TemporaryDirectory(dir=disc_root, prefix=".xex-") as temporary:
+        for name, original in (("default.xex", disc["default.xex"]),
+                               ("default.xexp", update["default.xexp"])):
+            staged = Path(temporary) / name
+            shutil.copy2(original, staged)
+            staged.replace(disc_root / name)
+    return disc_root, update_root
+
+
+def packages(*, graphical=False):
+    listing = subprocess.run(["rpm", "-qa", "--qf", "%{NAME}\n"], check=True,
+                             text=True, capture_output=True)
+    missing = sorted(set(PACKAGES) - set(listing.stdout.splitlines()))
+    if missing:
+        if graphical:
+            if not shutil.which("pkexec"):
+                raise SetupError("Instale as dependências pelo terminal: sudo dnf install "
+                                 + " ".join(missing))
+            run("pkexec", "/usr/bin/dnf", "install", "-y", *missing,
+                log=local_directory("XDG_DATA_HOME", ".local/share") / "instalacao.log")
+        else:
+            say("O Fedora vai pedir autorização para instalar as dependências no terminal.")
+            run("sudo", "dnf", "install", *missing)
+
+
+def checkout(path, repo, commit, log):
+    path.mkdir(parents=True, exist_ok=True)
+    if not (path / ".git").exists():
+        run("git", "init", path, log=log)
+    head = subprocess.run(["git", "-C", path, "rev-parse", "--verify", "HEAD"],
+                          text=True, capture_output=True)
+    if head.stdout.strip() != commit:
+        run("git", "-C", path, "fetch", "--depth", "1",
+            f"https://github.com/NeverCookFirst/{repo}.git", commit, log=log)
+        run("git", "-C", path, "checkout", "--detach", commit, log=log)
+
+
+def build(cache, play, disc_root, xex, jobs, log):
+    patches = ("rexglue-vulkan.patch", "rexglue-linux-toypad.patch",
+               "rexglue-codegen-registration.patch", "rexglue-linux-shm.patch",
+               "rexglue-vulkan-render-correctness.patch", "rexglue-vulkan-addressing.patch",
+               "rexglue-vulkan-texture-exponent.patch", "rexglue-vulkan-present-sync.patch",
+               "rexglue-vulkan-present-pipeline.patch",
+               "rexglue-vulkan-resolve-barrier.patch",
+               "rexglue-vulkan-occlusion.patch",
+               "rexglue-vulkan-memexport-rendering.patch",
+               "rexglue-vulkan-readback-lifetime.patch", "rexglue-vulkan-memexport-streams.patch",
+               "rexglue-geometry-cache-invalidation.patch", "rexglue-sdl-audio-endpoint.patch",
+               "rexglue-file-read-position.patch", "rexglue-vfs-read-completion.patch",
+               "rexglue-runtime-transition-safety.patch", "rexglue-scatter-read-completion.patch",
+               "rexglue-archive-read-diagnostics.patch", "rexglue-posix-wait-deadline.patch",
+               "rexglue-posix-alertable-poll.patch",
+               "rexglue-vulkan-storage-version.patch",
+               "rexglue-vulkan-fence-diagnostics.patch", "rexglue-vulkan-progress-watchdog.patch",
+               "rexglue-linux-frame-pacing.patch", "rexglue-vulkan-async-pipeline.patch",
+               "rexglue-toypad-overlay.patch")
+    patch_hash = hashlib.sha256()
+    for name in patches:
+        patch_hash.update((ROOT / "tools" / name).read_bytes())
+    sdk_id = f"{SDK[:12]}-{patch_hash.hexdigest()[:12]}"
+    sdk, prefix = cache / f"sdk-{sdk_id}", cache / f"install-{sdk_id}"
+    say("Preparando o ReXGlue com Vulkan e SDL3.")
+    checkout(sdk, "rexglue-sdk", SDK, log)
+    run("git", "-C", sdk, "submodule", "update", "--init", "--depth", "1", "--recursive", "--",
+        *(f"thirdparty/{module}" for module in SDK_MODULES), log=log)
+    run("bash", ROOT / "tools/apply-rexglue-vulkan-patch.sh", sdk, log=log)
+    sdk_build = cache / f"build-{sdk_id}"
+    flags = ("-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_C_COMPILER=clang",
+             "-DCMAKE_CXX_COMPILER=clang++")
+    run("cmake", "-S", sdk, "-B", sdk_build, *flags, f"-DCMAKE_INSTALL_PREFIX={prefix}",
+        "-DREXGLUE_USE_VULKAN=ON", "-DREXGLUE_USE_D3D12=OFF", "-DREXGLUE_ENABLE_TRACY=OFF",
+        log=log)
+    run("cmake", "--build", sdk_build, "--target", "install", "--parallel", jobs, log=log)
+
+    sources = ROOT / "rexlego"
+    manifest = (sources / "legodimensions_manifest.toml.example").read_text()
+    manifest = re.sub(r'^game_root = .*$', lambda _: f"game_root = {quote(disc_root)}",
+                      manifest, flags=re.M)
+    manifest = re.sub(r'^file_path = .*$', lambda _: f"file_path = {quote(disc_root / 'default.xex')}",
+                      manifest, flags=re.M)
+    with xex.open("rb") as original:
+        digest = hashlib.file_digest(original, "sha256").hexdigest()
+    codegen_id = hashlib.sha256(manifest.encode() + digest.encode() +
+                                (sources / "legodimensions_config.toml").read_bytes()).hexdigest()[:16]
+    game = cache / f"game-{sdk_id}-{codegen_id}"
+    game.mkdir(exist_ok=True)
+    shutil.copy2(sources / "CMakeLists.txt", game)
+    shutil.copy2(sources / "legodimensions_config.toml", game)
+    for name in ("src", "res"):
+        shutil.copytree(sources / name, game / name, dirs_exist_ok=True)
+    manifest_path = game / "legodimensions_manifest.toml"
+    if not manifest_path.is_file() or manifest_path.read_text() != manifest:
+        write_text(manifest_path, manifest)
+
+    generated = game / "generated"
+    stamp = generated / ".launcher-complete"
+    if not stamp.exists() or not (generated / "rexglue.cmake").is_file():
+        say("Gerando os fontes a partir do disco e do TU23.")
+        if generated.exists():
+            shutil.rmtree(generated)
+        run(prefix / "bin/rexglue", "codegen", "--pointer_table_scan", manifest_path,
+            cwd=game, log=log)
+        if not (generated / "rexglue.cmake").is_file():
+            raise SetupError("A geração de código não produziu rexglue.cmake.")
+        stamp.touch()
+    say("Compilando o jogo. Na primeira execução, esta etapa pode demorar.")
+    game_build = game / "build"
+    run("cmake", "-S", game, "-B", game_build, *flags, f"-DCMAKE_PREFIX_PATH={prefix}",
+        "-DREXGLUE_RECOMP_DEBUG_INFO=none", f"-DCMAKE_RUNTIME_OUTPUT_DIRECTORY={play}", log=log)
+    run("cmake", "--build", game_build, "--target", "legodimensions", "--parallel", jobs, log=log)
+
+    engine = cache / f"modloader-{MODLOADER[:12]}"
+    checkout(engine, "DimensionsModLoader", MODLOADER, log)
+    project = cache / "modcli-source"
+    project.mkdir(exist_ok=True)
+    for pattern in ("*.cs", "*.csproj", "*.patch"):
+        for source in (ROOT / "DimensionsModManager-CLI").glob(pattern):
+            shutil.copy2(source, project)
+    modcli = play / "tools/modcli"
+    run("dotnet", "publish", project / "ModCli.csproj", "-c", "Release",
+        "-o", modcli, "-p:NuGetAudit=false", f"-p:ModEngineSourceDir={engine}", log=log)
+    return modcli / "modcli"
+
+
+def copy_update(source, destination, log):
+    # Dereference all links so the mod CLI only changes local copies.
+    run("cp", "-RL", "--reflink=auto", "--", source, destination, log=log)
+    run("chmod", "-R", "u+rwX", destination, log=log)
+
+
+def prepare_mod(cli, update, stage, base, review, mods, selected, enable_ptbr, log):
+    review.mkdir(parents=True, exist_ok=True)
+    mods.mkdir(parents=True, exist_ok=True)
+    original = review / "original_tu23.csv"
+    translated = False
+    with tempfile.TemporaryDirectory(dir=stage, prefix="mod-") as temporary, ExitStack() as rollback:
+        work = Path(temporary)
+        destination = Path(tempfile.mkdtemp(dir=stage, prefix="update-mods-"))
+        rollback.callback(shutil.rmtree, destination)
+        # Modcli records absolute archive paths for F8's restore operation.
+        candidate = destination / "update"
+        available = work / "mods"
+        available.mkdir()
+        for mod in mods.iterdir():
+            if mod.name != MOD and mod.is_dir():
+                (available / mod.name).symlink_to(mod)
+        copy_update(update, candidate, log)
+        selection = [name for name in selected if name != MOD]
+        if base is not None:
+            try:
+                patch_dat = named_entries(update)["patch.dat"]
+                result = run(cli, "extract", patch_dat, "STUFF/TEXT/TEXT.CSV", original,
+                             capture=True, log=log)
+                match = re.search(r"^entry .* z=([0-9]+) s=", result, re.M)
+                if match is None:
+                    raise SetupError("Tamanho da entrada TEXT.CSV indisponível.")
+                options = ("--original", original, "--base", base, "--review",
+                           review / "missing_strings_ptbr.csv")
+                builder = ROOT / "tools/ptbr_patch_builder.py"
+                if not (review / "missing_strings_ptbr.csv").exists():
+                    run(sys.executable, builder, "scan", *options, log=log)
+                run(sys.executable, builder, "merge", *options, "--max-bytes", match[1],
+                    "--compact-xbox360", "--fit-community", "--output-mod", available / MOD, log=log)
+                if enable_ptbr:
+                    run(cli, "apply", candidate, available, "x360", *selection, MOD, log=log)
+                    selection.append(MOD)
+                shutil.copytree(available / MOD, mods / MOD, dirs_exist_ok=True)
+                translated = True
+                say(f"Tradução preparada. Planilha de revisão em {review / 'missing_strings_ptbr.csv'}")
+            except (SetupError, OSError) as error:
+                # A failed patch can leave the working archives half-written.
+                # Discard this attempt before making a fresh unmodified copy.
+                say(f"O PT-BR não foi aplicado. O jogo abrirá em inglês. {error}")
+                selection = [name for name in selection if name != MOD]
+                shutil.rmtree(candidate)
+                copy_update(update, candidate, log)
+        if selection and MOD not in selection:
+            run(cli, "apply", candidate, available, "x360", *selection, log=log)
+        rollback.pop_all()
+    return candidate, translated, selection
+
+
+def settings(path, values):
+    if path.is_file():
+        current = path.read_text()
+    else:
+        current = (ROOT / "rexlego/legodimensions.vulkan-4gb.toml.example").read_text()
+        values.update(achievement_locale=quote("pt-BR"), user_language="1", user_country="103",
+                      updates_check="false")
+    for key, value in values.items():
+        assignment = f"{key} = {value}"
+        current, occurrences = re.subn(rf"(?m)^{key}\s*=.*$", lambda _: assignment, current)
+        if not occurrences:
+            current = assignment + "\n" + current
+    tomllib.loads(current)
+    write_text(path, current)
+
+
+def update_vulkan_compatibility(config):
+    current = tomllib.loads(config.read_text())
+    missing = [key for key in VULKAN_COMPATIBILITY_KEYS if key not in current]
+    if missing:
+        profile = tomllib.loads((ROOT / "rexlego/legodimensions.vulkan-4gb.toml.example").read_text())
+        settings(config, {key: json.dumps(profile[key]) for key in missing})
+
+
+def locator(path):
+    return Path(path).expanduser().resolve()
+
+
+def prepare_toy_pad_images(config, data):
+    from tools.toypad_icon_import import prepare_icons
+
+    values = tomllib.loads(config.read_text())
+    try:
+        count = prepare_icons(Path(values["modcli_path"]), Path(values["game_data_root"]),
+                              Path(values["update_data_root"]), Path(values["user_data_root"]),
+                              data / "toypad-game-images")
+    except (ImportError, KeyError, OSError, ValueError) as error:
+        say(f"Ícones do Toy Pad: {error}")
+    else:
+        if count:
+            say(f"{count} ícones do Toy Pad preparados dos arquivos locais do jogo.")
+
+
+def local_directory(variable, default):
+    return locator(os.getenv(variable) or Path.home() / default) / APP
+
+
+def supplemental_update(cache, base, modded, args):
+    try:
+        ensure_official_update(cache / "official-update-0.1.38", base, modded, say,
+                               args.instalador_oficial)
+    except (OSError, ValueError, BadZipFile) as error:
+        raise SetupError(f"Não foi possível instalar os arquivos extras do Recomp. {error}") from error
+
+
+def desktop_entry(path):
+    # Desktop-entry Exec has its own quoting rules and percent field codes.
+    executable = str(Path(__file__).resolve()).replace("%", "%%")
+    executable = re.sub(r'([\\"$`])', r'\\\1', executable).replace("\\", "\\\\")
+    local_icon = ROOT / "tools/assets/dimensions-portal.png"
+    icon = str(local_icon).replace("\\", "\\\\") if local_icon.is_file() else "applications-games"
+    write_text(path, "[Desktop Entry]\nType=Application\nName=Jogar Dimensions\n"
+                     "Comment=Preparar e abrir Dimensions Recompiled no Fedora\n"
+                     f"Icon={icon}\n"
+                     f'Exec=env SDL_VIDEODRIVER=x11 SDL_APP_ID={APP} "{executable}" --menu\n'
+                     f"Terminal=false\nStartupWMClass={APP}\nCategories=Game;\n")
+    path.chmod(0o755)
+
+
+def main(args):
+    if args.criar_atalho is not None:
+        desktop_entry(locator(args.criar_atalho))
+        return
+    if platform.machine() != "x86_64" or platform.freedesktop_os_release().get("ID") != "fedora":
+        raise SetupError("Este launcher foi preparado para Fedora Linux x86_64.")
+    if args.jobs < 1:
+        raise SetupError("--jobs precisa ser pelo menos 1.")
+
+    data = local_directory("XDG_DATA_HOME", ".local/share")
+    cache = local_directory("XDG_CACHE_HOME", ".cache")
+    data.mkdir(parents=True, exist_ok=True)
+    with (data / "launcher.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise SetupError("Já existe uma instalação ou sessão em execução.") from error
+        launch(args, data, cache)
+
+
+def launch(args, data, cache):
+    state_path = data / "launcher.json"
+    state = json.loads(state_path.read_text()) if state_path.is_file() else {}
+    paths_file = data / "caminhos.json"
+    paths = json.loads(paths_file.read_text()) if paths_file.is_file() else state
+    play = data / "jogo"
+    binary, config = play / "legodimensions", play / "legodimensions.toml"
+    disc_input, update_input = args.disco, args.tu23
+    fps = args.fps
+    open_toy_pad = getattr(args, "toypad", False)
+    saved_disc, saved_update = paths.get("disc"), paths.get("update")
+    disc_cache = cached_version(data, paths, "disc", "disco")
+    update_cache = cached_version(data, paths, "update", "tu23")
+    if getattr(args, "menu", False) and (os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")):
+        try:
+            from tools.launcher_window import choose_sources
+            from tools.launcher_achievements import show_achievements
+            from tools.launcher_controls import show_controls
+            cached_sources = {path for path, version in
+                              ((saved_disc, disc_cache), (saved_update, update_cache)) if version}
+
+            def open_controls(parent, status):
+                def save_controls(values):
+                    settings(config, {key: quote(value) if isinstance(value, str) else json.dumps(value)
+                                      for key, value in values.items()})
+                    status.set_text("Controles salvos.")
+
+                try:
+                    saved = tomllib.loads(config.read_text()) if config.is_file() else {}
+                    mappings = Path(saved.get("hid_mappings_file") or "gamecontrollerdb.txt")
+                    saved["hid_mappings_file"] = play / mappings
+                    show_controls(parent, saved, save_controls)
+                except (OSError, ValueError):
+                    status.set_text("Não foi possível ler a configuração dos controles.")
+
+            def open_achievements(parent, status):
+                try:
+                    saved = tomllib.loads(config.read_text()) if config.is_file() else {}
+                    save_root = locator(saved.get("user_data_root") or data / "saves")
+                    locale = saved.get("achievement_locale", "auto")
+                    portuguese = locale == "pt-BR" or (locale == "auto" and saved.get("user_language") == 9)
+                    show_achievements(parent, save_root, "pt-BR" if portuguese else "en")
+                except (OSError, ValueError):
+                    status.set_text("Não foi possível ler a configuração das conquistas.")
+
+            disc_input, update_input, fps, show_toy_pad = choose_sources(
+                disc_input or saved_disc, update_input or saved_update, binary.is_file(),
+                cached_sources, fps=fps, controls=open_controls, achievements=open_achievements)
+            open_toy_pad = open_toy_pad or show_toy_pad
+        except (ImportError, ValueError):
+            pass  # Other desktops may only have the Zenity picker.
+    disc_source = input_source(disc_input, saved_disc,
+                               "Selecione a ISO ou a pasta extraída do disco", disc_cache)
+    update_source = input_source(update_input, saved_update,
+                                 "Selecione o arquivo do TU23 ou a pasta extraída", update_cache)
+    requested_base = args.ptbr or (paths.get("base") if paths.get("base") != str(COMMUNITY) else None)
+    base = locator(requested_base or COMMUNITY)
+    if not base.is_file() and requested_base:
+        raise SetupError(f"Arquivo de tradução não encontrado: {base}")
+    base = base if base.is_file() else None
+    signature = {"disc": str(disc_source), "update": str(update_source),
+                 "base": str(base) if base else None}
+    versions = {"disc_version": source_version(disc_source, saved_disc, disc_cache),
+                "update_version": source_version(update_source, saved_update, update_cache)}
+    log = data / "instalacao.log"
+    signature.update({name: value for name, value in versions.items() if value is not None})
+    ready = (binary.is_file() and config.is_file() and state.get("ready")
+             and all(state.get(key) == signature.get(key) for key in (*signature, *versions)))
+    rebuild = not ready or args.reconfigurar
+    if not rebuild:
+        configured = tomllib.loads(config.read_text())
+        update_root = Path(configured["update_data_root"])
+        modded = Path(configured.get("mods_update_root") or update_root)
+    show_progress = args.menu and (rebuild or not has_official_update(update_root))
+    with install_progress(show_progress, log):
+        disc = imported_source(disc_source, versions["disc_version"], "disco", data, cache, log, graphical=args.menu)
+        update = imported_source(update_source, versions["update_version"], "tu23", data, cache, log, graphical=args.menu)
+        disc_files, update_files = validate_inputs(disc, update)
+        if paths != signature:
+            write_text(paths_file, json.dumps(signature))
+        if rebuild:
+            if base is None:
+                say("A tradução da comunidade não está disponível. O texto do jogo ficará em inglês.")
+            play.mkdir(parents=True, exist_ok=True)
+            cache.mkdir(parents=True, exist_ok=True)
+            say(f"Log da instalação em {log}")
+            packages(graphical=args.menu)
+            variant = hashlib.sha256(f"{disc}\n{update}".encode()).hexdigest()[:16]
+            stage = data / "conteudo" / variant
+            disc_root, update_root = stage_inputs(stage, disc_files, update_files)
+            supplemental_update(cache, update_root, update_root, args)
+            cli = build(cache, play, disc_root, disc_files["default.xex"], args.jobs, log)
+            saves, shaders, mods = data / "saves", data / "shaders", play / "mods"
+            saves.mkdir(exist_ok=True)
+            shaders.mkdir(exist_ok=True)
+            config_values = tomllib.loads(config.read_text()) if config.is_file() else {}
+            selection = [name.strip() for name in config_values.get("mods", "").split(",") if name.strip()]
+            enable_ptbr = MOD in selection or not config.is_file() or not state.get("translated")
+            modded, translated, selection = prepare_mod(cli, update_root, stage, base, stage / "ptbr", mods,
+                                                         selection, enable_ptbr, log)
+            values = {key: quote(value) for key, value in {
+                "game_data_root": disc_root, "update_data_root": update_root, "user_data_root": saves,
+                "cache_root": shaders, "mods_update_root": modded, "mods_root": mods,
+                "modcli_path": cli, "mods_game_root": "", "mods_content_root": "",
+            }.items()}
+            values["mods"] = quote(",".join(selection))
+            settings(config, values)
+            write_text(state_path, json.dumps(dict(signature, ready=True, translated=translated)))
+        else:
+            supplemental_update(cache, update_root, modded, args)
+    update_vulkan_compatibility(config)
+    if "bind_fullscreen" not in tomllib.loads(config.read_text()):
+        settings(config, {"bind_fullscreen": quote("F11")})
+    if fps is not None:
+        settings(config, {"frame_rate": quote(str(fps)), "framerate_limit": str(fps)})
+    prepare_toy_pad_images(config, data)
+    if args.so_instalar:
+        say(f"Instalação pronta em {play}")
+    else:
+        say("Abrindo Dimensions Recompiled.")
+        env = os.environ.copy()
+        if open_toy_pad:
+            env["DIMENSIONS_OPEN_TOYPAD"] = "1"
+        catalog = ROOT.parent / "toypad/LD-ToyPad-Emulator/server/json"
+        if (catalog / "charactermap.json").is_file() and (catalog / "tokenmap.json").is_file():
+            env.setdefault("DIMENSIONS_TOYPAD_CATALOG", str(catalog))
+        configuration = tomllib.loads(config.read_text())
+        display_args = ("--fullscreen",) if configuration.get("fullscreen", True) else ()
+        log_args = () if configuration.get("log_file") else ("--log_file=game.log",)
+        run(binary, *display_args, *log_args, cwd=play,
+            log=data / "jogo.log" if args.menu else None, env=env)
+
+
+def cli():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--disco", type=Path, help="ISO Xbox 360 ou pasta extraída do disco")
+    parser.add_argument("--tu23", type=Path, help="arquivo STFS ou pasta extraída do Title Update 23")
+    parser.add_argument("--instalador-oficial", type=Path,
+                        help="instalador oficial 0.1.38 local para obter os arquivos extras")
+    parser.add_argument("--ptbr", type=Path, help="TEXT.CSV da tradução PT-BR")
+    parser.add_argument("--jobs", type=int, default=1, help="compilações em paralelo (padrão 1)")
+    parser.add_argument("--fps", type=int, choices=(30, 60),
+                        help="define e salva o limite de FPS e o alvo do jogo")
+    parser.add_argument("--so-instalar", action="store_true", help="configura sem abrir o jogo")
+    parser.add_argument("--reconfigurar", action="store_true", help="refaz a instalação e reaplica PT-BR")
+    parser.add_argument("--criar-atalho", type=Path, metavar="ARQUIVO.desktop")
+    parser.add_argument("--toypad", action="store_true", help="abre o jogo com o painel do Toy Pad")
+    parser.add_argument("--menu", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    try:
+        return main(args) or 0
+    except (KeyboardInterrupt, EOFError):
+        say("Operação cancelada.")
+        return 130
+    except (SetupError, OSError, ValueError, subprocess.CalledProcessError) as error:
+        message = f"Dimensions Recompiled: {error}"
+        print(message, file=sys.stderr, flush=True)
+        if args.menu and gui():
+            subprocess.run(["zenity", "--error", "--no-markup", "--text", message], check=False)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(cli())

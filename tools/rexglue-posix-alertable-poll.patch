@@ -1,0 +1,143 @@
+--- a/src/core/threading_posix.cpp
++++ b/src/core/threading_posix.cpp
+@@ -1113,7 +1113,7 @@
+   if (deadline == std::chrono::steady_clock::time_point::max()) {
+     return kAlertablePollSlice;
+   }
+-  auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
++  auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
+       deadline - std::chrono::steady_clock::now());
+   if (remaining <= std::chrono::milliseconds::zero()) {
+     return std::chrono::milliseconds::zero();
+@@ -1171,17 +1171,19 @@
+   }
+ 
+   ScopedAlertableState alertable_state_guard(true);
++  // Even an immediate wait must check the object after dispatching pending APCs.
++  const bool poll = timeout == std::chrono::milliseconds::zero();
+   auto deadline = ComputeAlertableDeadline(timeout);
+ 
+   while (true) {
+     if (DispatchCurrentThreadUserCallback()) {
+       return WaitResult::kUserCallback;
+     }
+-    if (HasAlertableTimeoutElapsed(deadline)) {
++    if (!poll && HasAlertableTimeoutElapsed(deadline)) {
+       return WaitResult::kTimeout;
+     }
+     auto result = posix_wait_handle->condition().Wait(ComputeAlertableWaitTimeout(deadline));
+-    if (result != WaitResult::kTimeout) {
++    if (poll || result != WaitResult::kTimeout) {
+       return result;
+     }
+   }
+@@ -1204,16 +1206,17 @@
+   }
+ 
+   ScopedAlertableState alertable_state_guard(true);
++  const bool poll = timeout == std::chrono::milliseconds::zero();
+   auto deadline = ComputeAlertableDeadline(timeout);
+   while (true) {
+     if (DispatchCurrentThreadUserCallback()) {
+       return WaitResult::kUserCallback;
+     }
+-    if (HasAlertableTimeoutElapsed(deadline)) {
++    if (!poll && HasAlertableTimeoutElapsed(deadline)) {
+       return WaitResult::kTimeout;
+     }
+     result = posix_wait_handle_to_wait_on->condition().Wait(ComputeAlertableWaitTimeout(deadline));
+-    if (result != WaitResult::kTimeout) {
++    if (poll || result != WaitResult::kTimeout) {
+       return result;
+     }
+   }
+@@ -1245,17 +1248,18 @@
+   }
+ 
+   ScopedAlertableState alertable_state_guard(true);
++  const bool poll = timeout == std::chrono::milliseconds::zero();
+   auto deadline = ComputeAlertableDeadline(timeout);
+   while (true) {
+     if (DispatchCurrentThreadUserCallback()) {
+       return std::make_pair(WaitResult::kUserCallback, 0);
+     }
+-    if (HasAlertableTimeoutElapsed(deadline)) {
++    if (!poll && HasAlertableTimeoutElapsed(deadline)) {
+       return std::make_pair(WaitResult::kTimeout, 0);
+     }
+     auto result = PosixConditionBase::WaitMultiple(std::vector<PosixConditionBase*>(conditions),
+                                                    wait_all, ComputeAlertableWaitTimeout(deadline));
+-    if (result.first != WaitResult::kTimeout) {
++    if (poll || result.first != WaitResult::kTimeout) {
+       return result;
+     }
+   }
+--- a/src/system/xobject.cpp
++++ b/src/system/xobject.cpp
+@@ -9,6 +9,7 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <algorithm>
+ #include <utility>
+ #include <vector>
+ 
+@@ -32,6 +33,15 @@
+ namespace rex::system {
+ namespace {
+ 
++std::chrono::milliseconds ScaleWaitTimeout(uint32_t milliseconds) {
++  if (!milliseconds) {
++    return std::chrono::milliseconds::zero();
++  }
++  // Guest clock scaling can also truncate a positive wait into a poll.
++  return std::chrono::milliseconds(
++      std::max(1u, chrono::Clock::ScaleGuestDurationMillis(milliseconds)));
++}
++
+ // Report title-thread waits before continuing to honor an infinite guest wait.
+ template <typename Wait, typename Report>
+ auto WaitWithMainThreadDiagnostics(std::chrono::milliseconds timeout, Wait wait, Report report) {
+@@ -221,7 +231,11 @@
+     return 0;
+   } else if (timeout_ticks < 0) {
+     // Relative time.
+-    return (uint32_t)(-timeout_ticks / 10000);  // Ticks -> MS
++    // Round up to the host millisecond resolution and handle INT64_MIN
++    // without signed overflow. Zero below still denotes an immediate poll.
++    const auto ticks = uint64_t{0} - static_cast<uint64_t>(timeout_ticks);
++    const auto milliseconds = (ticks + 9999) / 10000;
++    return static_cast<uint32_t>(std::min<uint64_t>(milliseconds, UINT32_MAX));
+   } else {
+     return 0;
+   }
+@@ -235,8 +249,7 @@
+     return X_STATUS_SUCCESS;
+   }
+ 
+-  auto timeout_ms = opt_timeout ? std::chrono::milliseconds(chrono::Clock::ScaleGuestDurationMillis(
+-                                      TimeoutTicksToMs(*opt_timeout)))
++  auto timeout_ms = opt_timeout ? ScaleWaitTimeout(TimeoutTicksToMs(*opt_timeout))
+                                 : std::chrono::milliseconds::max();
+ 
+   XThread::CheckTitleTermination();
+@@ -270,8 +283,7 @@
+ X_STATUS XObject::SignalAndWait(XObject* signal_object, XObject* wait_object, uint32_t wait_reason,
+                                 uint32_t processor_mode, uint32_t alertable,
+                                 uint64_t* opt_timeout) {
+-  auto timeout_ms = opt_timeout ? std::chrono::milliseconds(chrono::Clock::ScaleGuestDurationMillis(
+-                                      TimeoutTicksToMs(*opt_timeout)))
++  auto timeout_ms = opt_timeout ? ScaleWaitTimeout(TimeoutTicksToMs(*opt_timeout))
+                                 : std::chrono::milliseconds::max();
+ 
+   auto result =
+@@ -303,8 +315,7 @@
+     assert_not_null(wait_handles[i]);
+   }
+ 
+-  auto timeout_ms = opt_timeout ? std::chrono::milliseconds(chrono::Clock::ScaleGuestDurationMillis(
+-                                      TimeoutTicksToMs(*opt_timeout)))
++  auto timeout_ms = opt_timeout ? ScaleWaitTimeout(TimeoutTicksToMs(*opt_timeout))
+                                 : std::chrono::milliseconds::max();
+ 
+   XThread::CheckTitleTermination();

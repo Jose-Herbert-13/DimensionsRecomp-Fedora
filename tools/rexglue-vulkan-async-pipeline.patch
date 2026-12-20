@@ -1,0 +1,139 @@
+--- a/src/graphics/vulkan/pipeline_cache.cpp
++++ b/src/graphics/vulkan/pipeline_cache.cpp
+@@ -51,6 +51,8 @@
+ #include <rex/ui/vulkan/util.h>
+ 
+ #include "driver_pipeline_cache.h"
++
++REXCVAR_DECLARE(bool, vulkan_async_skip_incomplete_frames);
+ 
+ REXCVAR_DEFINE_INT32(vulkan_pipeline_warmup_limit, 768, "GPU/Vulkan",
+                      "Maximum pipeline descriptions preloaded at launch (0 = on demand)")
+@@ -1154,6 +1156,14 @@
+ 
+   auto it = pipelines_.find(description);
+   if (it != pipelines_.end()) {
++    // A queued pipeline with no Vulkan handle is valid only for callers that
++    // can skip the draw and keep the last complete frame.
++    if (pipeline_handle_out && it->second.is_placeholder.load(std::memory_order_acquire)) {
++      pipeline_out = it->second.pipeline.load(std::memory_order_acquire);
++      pipeline_layout_out = it->second.pipeline_layout.load(std::memory_order_acquire);
++      *pipeline_handle_out = &it->second;
++      return true;
++    }
+     VkPipeline found_pipeline = it->second.pipeline.load(std::memory_order_acquire);
+     if (found_pipeline == VK_NULL_HANDLE) {
+       PipelineCreationArguments creation_arguments;
+@@ -1186,20 +1196,30 @@
+   bool queued_async_creation = false;
+   if (use_async) {
+     creation_arguments_real.priority = async_priority;
+-    PipelineCreationArguments creation_arguments_placeholder;
+-    if (TryGetPipelineCreationArgumentsForDescription(description, &pipeline,
+-                                                      creation_arguments_placeholder, true)) {
++    // IssueDraw omits placeholders when the presenter holds incomplete
++    // frames. In that mode there is no reason to create a placeholder
++    // VkPipeline on the render thread before queuing the real one.
++    if (pipeline_handle_out && REXCVAR_GET(vulkan_async_skip_incomplete_frames)) {
+       pipeline.second.is_placeholder.store(true, std::memory_order_release);
+-      if (EnsurePipelineCreated(creation_arguments_placeholder, placeholder_pixel_shader_)) {
+-        {
+-          std::lock_guard<std::mutex> lock(creation_request_lock_);
+-          creation_queue_.push(creation_arguments_real);
++      queued_async_creation = true;
++    } else {
++      PipelineCreationArguments creation_arguments_placeholder;
++      if (TryGetPipelineCreationArgumentsForDescription(description, &pipeline,
++                                                        creation_arguments_placeholder, true)) {
++        pipeline.second.is_placeholder.store(true, std::memory_order_release);
++        queued_async_creation =
++            EnsurePipelineCreated(creation_arguments_placeholder, placeholder_pixel_shader_);
++        if (!queued_async_creation) {
++          pipeline.second.is_placeholder.store(false, std::memory_order_release);
+         }
+-        creation_request_cond_.notify_one();
+-        queued_async_creation = true;
+-      } else {
+-        pipeline.second.is_placeholder.store(false, std::memory_order_release);
+-      }
++      }
++    }
++    if (queued_async_creation) {
++      {
++        std::lock_guard<std::mutex> lock(creation_request_lock_);
++        creation_queue_.push(creation_arguments_real);
++      }
++      creation_request_cond_.notify_one();
+     }
+   }
+ 
+@@ -1230,7 +1250,8 @@
+   if (pipeline_handle_out) {
+     *pipeline_handle_out = &pipeline.second;
+   }
+-  return pipeline_out != VK_NULL_HANDLE && pipeline_layout_out != nullptr;
++  return (queued_async_creation && pipeline_handle_out) ||
++         (pipeline_out != VK_NULL_HANDLE && pipeline_layout_out != nullptr);
+ }
+ 
+ bool VulkanPipelineCache::IsCreatingPipelines() const {
+@@ -1253,10 +1274,13 @@
+     return;
+   }
+   const auto* pipeline = reinterpret_cast<const Pipeline*>(handle);
++  // Seeing the worker clear the flag also makes its pipeline and layout
++  // stores visible before the caller reads the handles.
++  const bool pending = pipeline->is_placeholder.load(std::memory_order_acquire);
+   pipeline_out = pipeline->pipeline.load(std::memory_order_acquire);
+   pipeline_layout_out = pipeline->pipeline_layout.load(std::memory_order_acquire);
+   if (is_placeholder_out) {
+-    *is_placeholder_out = pipeline->is_placeholder.load(std::memory_order_acquire);
++    *is_placeholder_out = pending;
+   }
+ }
+ 
+@@ -3575,6 +3599,7 @@
+       } else {
+         creation_arguments.pipeline->second.pipeline.store(VK_NULL_HANDLE,
+                                                            std::memory_order_release);
++        creation_arguments.pipeline->second.is_placeholder.store(false, std::memory_order_release);
+       }
+     }
+ 
+@@ -3608,6 +3633,7 @@
+       } else {
+         creation_arguments.pipeline->second.pipeline.store(VK_NULL_HANDLE,
+                                                            std::memory_order_release);
++        creation_arguments.pipeline->second.is_placeholder.store(false, std::memory_order_release);
+       }
+     }
+   }
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -2289,10 +2289,7 @@
+     return;
+   }
+ 
+-  bool skip_present_due_async_placeholder = REXCVAR_GET(async_shader_compilation) &&
+-                                            REXCVAR_GET(vulkan_async_skip_incomplete_frames) &&
+-                                            frame_used_async_placeholder_pipeline_;
+-  if (skip_present_due_async_placeholder) {
++  if (frame_used_async_placeholder_pipeline_) {
+     static bool skipped_incomplete_frame_logged = false;
+     if (!skipped_incomplete_frame_logged) {
+       skipped_incomplete_frame_logged = true;
+@@ -3866,8 +3863,12 @@
+   // may happen between pipeline configuration and binding.
+   pipeline_cache_->GetPipelineAndLayoutByHandle(pipeline_handle, pipeline, pipeline_layout_provider,
+                                                 &pipeline_is_placeholder);
+-  if (REXCVAR_GET(async_shader_compilation) && pipeline_is_placeholder) {
+-    frame_used_async_placeholder_pipeline_ = true;
++  // The current draw may already be queued if the setting was switched off
++  // while its worker was running. A missing handle still means it is pending.
++  if (pipeline_is_placeholder &&
++      (REXCVAR_GET(async_shader_compilation) || pipeline == VK_NULL_HANDLE)) {
++    frame_used_async_placeholder_pipeline_ |=
++        pipeline == VK_NULL_HANDLE || REXCVAR_GET(vulkan_async_skip_incomplete_frames);
+     return true;
+   }
+   if (pipeline == VK_NULL_HANDLE || pipeline_layout_provider == nullptr) {

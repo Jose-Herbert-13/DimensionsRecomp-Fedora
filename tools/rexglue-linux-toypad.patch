@@ -1,0 +1,32 @@
+--- a/src/input/input_system.cpp
++++ b/src/input/input_system.cpp
+@@ -22,7 +22,9 @@
+ #include <rex/input/mnk/mnk_input_driver.h>
+ #include <rex/input/nop/nop_input_driver.h>
+ #include <rex/input/portal/emulated_toypad.h>
++#if REX_PLATFORM_WIN32
+ #include <rex/input/portal/hardware_portal.h>
++#endif
+ #include <rex/input/sdl/sdl_input_driver.h>
+ #include <rex/input/state_merge.h>
+ #include <rex/input/xinput/xinput_input_driver.h>
+@@ -397,12 +399,15 @@
+ 
+     // LEGO Dimensions ToyPad. Only outside tool mode: the emulated one starts
+     // a loopback listener thread, which codegen has no use for.
+-    if (REXCVAR_GET(toypad_emulation)) {
++#if REX_PLATFORM_WIN32
++    if (!REXCVAR_GET(toypad_emulation)) {
++      REXLOG_INFO("Portal: using a physical portal over USB.");
++      input->SetPortal(std::make_unique<HardwarePortal>());
++    } else
++#endif
++    {
+       REXLOG_INFO("Portal: using the emulated ToyPad.");
+       input->SetPortal(std::make_unique<EmulatedToypad>());
+-    } else {
+-      REXLOG_INFO("Portal: using a physical portal over USB.");
+-      input->SetPortal(std::make_unique<HardwarePortal>());
+     }
+   }
+ 

@@ -1,0 +1,53 @@
+--- a/include/rex/codegen/function_graph.h
++++ b/include/rex/codegen/function_graph.h
+@@ -97,6 +97,9 @@
+ 
+   // Statistics
+   size_t functionCount() const { return functions_.size(); }
++
++  // A fresh graph has no unresolved branches during initial registration.
++  void setPendingNotificationsEnabled(bool enabled) { notifyPendingFunctions_ = enabled; }
+   size_t pendingCount() const;
+   size_t sealedCount() const;
+ 
+@@ -198,6 +201,7 @@
+   std::unordered_map<uint32_t, bool> functionHasXrefs_;  // entry -> hasXrefs
+   std::vector<std::pair<uint32_t, uint32_t>> chunks_;    // base, size pairs
+   MemoryReader memoryReader_;
++  bool notifyPendingFunctions_ = true;
+ 
+   // Notify all PENDING functions that a new function was added
+   void notifyFunctionAdded(FunctionNode* newFunction);
+--- a/src/codegen/function_graph.cpp
++++ b/src/codegen/function_graph.cpp
+@@ -762,8 +762,9 @@
+   // Track xrefs for merge eligibility
+   functionHasXrefs_[base] = hasXrefs;
+ 
+-  // Notify all PENDING functions
+-  notifyFunctionAdded(nodePtr);
++  if (notifyPendingFunctions_) {
++    notifyFunctionAdded(nodePtr);
++  }
+ 
+   return nodePtr;
+ }
+--- a/src/codegen/phase_register.cpp
++++ b/src/codegen/phase_register.cpp
+@@ -700,7 +700,15 @@
+ 
+ VoidResult Register(CodegenContext& ctx, ProgressReporter* reporter) {
+   (void)reporter;
+-  return registerEntryPoints(ctx);
++  if (ctx.graph.functionCount() != 0) {
++    return registerEntryPoints(ctx);
++  }
++
++  // Registration adds entry points, but branch discovery has not begun.
++  ctx.graph.setPendingNotificationsEnabled(false);
++  auto result = registerEntryPoints(ctx);
++  ctx.graph.setPendingNotificationsEnabled(true);
++  return result;
+ }
+ 
+ }  // namespace phases

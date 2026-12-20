@@ -1,0 +1,88 @@
+Publish NtReadFile status before the file wait handle and IO completion port.
+
+--- a/include/rex/system/xfile.h
++++ b/include/rex/system/xfile.h
+@@ -93,6 +93,10 @@
+   X_STATUS Read(uint32_t buffer_guess_address, uint32_t buffer_length, uint64_t byte_offset,
+                 uint32_t* out_bytes_read, uint32_t apc_context, bool notify_completion = true);
+ 
++  X_STATUS ReadWithStatus(uint32_t buffer_guest_address, uint32_t buffer_length,
++                          uint64_t byte_offset, uint32_t* out_bytes_read, uint32_t apc_context,
++                          X_IO_STATUS_BLOCK* io_status_block);
++
+   X_STATUS ReadScatter(uint32_t segments_guest_address, uint32_t length, uint64_t byte_offset,
+                        uint32_t* out_bytes_read, uint32_t apc_context);
+ 
+@@ -128,7 +132,8 @@
+   XFile();
+ 
+   X_STATUS ReadInternal(uint32_t buffer_guest_address, uint32_t buffer_length, uint64_t byte_offset,
+-                        uint32_t* out_bytes_read, uint32_t apc_context, bool notify_completion);
++                        uint32_t* out_bytes_read, uint32_t apc_context, bool notify_completion,
++                        X_IO_STATUS_BLOCK* io_status_block = nullptr);
+ 
+   rex::filesystem::File* file_ = nullptr;
+   std::unique_ptr<rex::thread::Event> async_event_ = nullptr;
+--- a/src/system/xfile.cpp
++++ b/src/system/xfile.cpp
+@@ -136,9 +136,17 @@
+                       notify_completion);
+ }
+ 
++X_STATUS XFile::ReadWithStatus(uint32_t buffer_guest_address, uint32_t buffer_length,
++                              uint64_t byte_offset, uint32_t* out_bytes_read, uint32_t apc_context,
++                              X_IO_STATUS_BLOCK* io_status_block) {
++  std::lock_guard<std::mutex> lock(file_lock_);
++  return ReadInternal(buffer_guest_address, buffer_length, byte_offset, out_bytes_read, apc_context,
++                      true, io_status_block);
++}
++
+ X_STATUS XFile::ReadInternal(uint32_t buffer_guest_address, uint32_t buffer_length,
+                              uint64_t byte_offset, uint32_t* out_bytes_read, uint32_t apc_context,
+-                             bool notify_completion) {
++                             bool notify_completion, X_IO_STATUS_BLOCK* io_status_block) {
+   if (byte_offset == uint64_t(-1) || byte_offset == uint64_t(-2)) {
+     // Use the current position for both the internal and guest seek sentinels.
+     byte_offset = position_;
+@@ -221,6 +229,12 @@
+     *out_bytes_read = uint32_t(bytes_read);
+   }
+ 
++  // A waiter may inspect the status block as soon as a file completion arrives.
++  if (io_status_block) {
++    io_status_block->information = XSUCCEEDED(result) ? uint32_t(bytes_read) : 0;
++    io_status_block->status = result;
++  }
++
+   if (notify_completion) {
+     XIOCompletion::IONotification notify;
+     notify.apc_context = apc_context;
+--- a/src/kernel/xboxkrnl/xboxkrnl_io.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_io.cpp
+@@ -249,13 +249,10 @@
+     if (true || file->is_synchronous()) {
+       // Synchronous.
+       uint32_t bytes_read = 0;
+-      result = file->Read(buffer.guest_address(), buffer_length,
+-                          byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : -1,
+-                          &bytes_read, apc_context.guest_address());
+-      if (io_status_block) {
+-        io_status_block->status = result;
+-        io_status_block->information = bytes_read;
+-      }
++      result = file->ReadWithStatus(buffer.guest_address(), buffer_length,
++                                    byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : -1,
++                                    &bytes_read, apc_context.guest_address(),
++                                    io_status_block.as<X_IO_STATUS_BLOCK*>());
+ 
+       // Queue the APC callback. It must be delivered via the APC mechanism even
+       // though were are completing immediately.
+@@ -306,7 +303,7 @@
+     }
+   }
+ 
+-  if (XFAILED(result) && io_status_block) {
++  if (XFAILED(result) && io_status_block && !signal_event) {
+     io_status_block->status = result;
+     io_status_block->information = 0;
+   }

@@ -1,0 +1,142 @@
+--- a/ModInfo.cs
++++ b/ModInfo.cs
+@@ -29,14 +29,14 @@
+     public string FolderPath { get; set; } = "";
+ 
+     [JsonIgnore]
+-    public string FilesPath => Path.Combine(FolderPath, "files");
++    public string FilesPath => CaseInsensitivePath.Resolve(Path.Combine(FolderPath, "files"));
+ 
+     /// <summary>
+     /// datfiles\ARCHIVE\internal\path.ext - files injected into the game's
+     /// ARCHIVE.DAT/.HDR pair instead of being copied loose.
+     /// </summary>
+     [JsonIgnore]
+-    public string DatFilesPath => Path.Combine(FolderPath, "datfiles");
++    public string DatFilesPath => CaseInsensitivePath.Resolve(Path.Combine(FolderPath, "datfiles"));
+ 
+     [JsonIgnore]
+     public bool Enabled { get; set; }
+@@ -49,7 +49,7 @@
+ 
+     public static ModInfo? Load(string modFolder)
+     {
+-        string manifestPath = Path.Combine(modFolder, "mod.json");
++        string manifestPath = CaseInsensitivePath.Resolve(Path.Combine(modFolder, "mod.json"));
+         ModInfo mod;
+         if (File.Exists(manifestPath))
+         {
+--- a/DatArchive.cs
++++ b/DatArchive.cs
+@@ -59,8 +59,8 @@
+ 
+     public DatArchive(string datPath)
+     {
+-        DatPath = datPath;
+-        HdrPath = HdrPathFor(datPath);
++        DatPath = CaseInsensitivePath.Resolve(datPath);
++        HdrPath = HdrPathFor(DatPath);
+         Parse();
+     }
+ 
+@@ -72,7 +72,7 @@
+     {
+         string ext = Path.GetExtension(datPath);
+         string hdrExt = ext.EndsWith("2", StringComparison.Ordinal) ? ".HDR2" : ".HDR";
+-        return Path.ChangeExtension(datPath, hdrExt);
++        return CaseInsensitivePath.Resolve(Path.ChangeExtension(datPath, hdrExt));
+     }
+ 
+     /// <summary>
+--- a/ModEngine.cs
++++ b/ModEngine.cs
+@@ -81,6 +81,7 @@
+     public static List<ModInfo> DiscoverMods(string modsRoot, string platform)
+     {
+         var mods = new List<ModInfo>();
++        modsRoot = CaseInsensitivePath.Resolve(modsRoot);
+         if (!Directory.Exists(modsRoot))
+         {
+             return mods;
+@@ -131,15 +132,16 @@
+     {
+         IEnumerable<string> Candidates(string dir)
+         {
+-            yield return Path.Combine(dir, archive + ".DAT");
+-            yield return Path.Combine(dir, archive + ".DAT2");
++            yield return CaseInsensitivePath.Resolve(Path.Combine(dir, archive + ".DAT"));
++            yield return CaseInsensitivePath.Resolve(Path.Combine(dir, archive + ".DAT2"));
+         }
+         foreach (string c in Candidates(gameDir))
+         {
+             if (File.Exists(c)) return c;
+         }
+-        foreach (string dir in searchDirs ?? Array.Empty<string>())
+-        {
++        foreach (string searchDir in searchDirs ?? Array.Empty<string>())
++        {
++            string dir = CaseInsensitivePath.Resolve(searchDir);
+             if (!Directory.Exists(dir)) continue;
+             foreach (string c in Candidates(dir))
+             {
+@@ -159,6 +161,7 @@
+     public static AppliedState ApplyMods(string gameDir, IReadOnlyList<ModInfo> mods,
+                                          IReadOnlyList<string>? archiveSearchDirs = null)
+     {
++        gameDir = CaseInsensitivePath.Resolve(gameDir);
+         if (!Directory.Exists(gameDir))
+         {
+             throw new DirectoryNotFoundException($"Game folder not found: {gameDir}");
+@@ -189,11 +192,12 @@
+         var state = new AppliedState { AppliedUtc = DateTime.UtcNow };
+         foreach ((string relPath, (string sourceFile, string modName)) in fileMap)
+         {
+-            string targetPath = Path.Combine(gameDir, relPath);
++            string targetPath = CaseInsensitivePath.Resolve(Path.Combine(gameDir, relPath));
++            string actualRelPath = Path.GetRelativePath(gameDir, targetPath);
+             bool hadOriginal = File.Exists(targetPath);
+             if (hadOriginal)
+             {
+-                string backupPath = Path.Combine(backupDir, relPath);
++                string backupPath = Path.Combine(backupDir, actualRelPath);
+                 Directory.CreateDirectory(Path.GetDirectoryName(backupPath)!);
+                 if (!File.Exists(backupPath))
+                 {
+@@ -204,7 +208,7 @@
+             File.Copy(sourceFile, targetPath, overwrite: true);
+             state.Entries.Add(new AppliedEntry
+             {
+-                RelPath = relPath,
++                RelPath = actualRelPath,
+                 HadOriginal = hadOriginal,
+                 SourceMod = modName,
+             });
+@@ -319,6 +323,7 @@
+     /// <summary>Puts every vanilla file back and removes added files.</summary>
+     public static int RestoreVanilla(string gameDir)
+     {
++        gameDir = CaseInsensitivePath.Resolve(gameDir);
+         AppliedState? state = GetAppliedState(gameDir);
+         if (state == null)
+         {
+@@ -328,7 +333,7 @@
+         int restored = 0;
+         foreach (AppliedEntry entry in state.Entries)
+         {
+-            string targetPath = Path.Combine(gameDir, entry.RelPath);
++            string targetPath = CaseInsensitivePath.Resolve(Path.Combine(gameDir, entry.RelPath));
+             if (entry.HadOriginal)
+             {
+                 string backupPath = Path.Combine(backupDir, entry.RelPath);
+@@ -354,9 +359,9 @@
+             string hdrBackup = Path.Combine(backupDir, original.Archive + ".HDR");
+             // Older state files only name the archive; those always lived in
+             // the game folder itself.
+-            string datPath = !string.IsNullOrEmpty(original.DatPath)
++            string datPath = CaseInsensitivePath.Resolve(!string.IsNullOrEmpty(original.DatPath)
+                 ? original.DatPath
+-                : Path.Combine(gameDir, original.Archive + ".DAT");
++                : Path.Combine(gameDir, original.Archive + ".DAT"));
+             string hdrPath = DatArchive.HdrPathFor(datPath);
+             if (File.Exists(hdrBackup))
+             {

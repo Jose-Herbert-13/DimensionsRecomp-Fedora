@@ -1,0 +1,81 @@
+# This repository is the Dimensions Recompiled workspace. Everything in it is
+# opt-in: the working folder is ~20 GB of game data, dumps, emulator clones and
+# other people's repositories, and none of that belongs here. So ignore the lot
+# and name the folders that are ours.
+/*
+
+!/.gitignore
+!/.gitattributes
+!/.gitmodules
+!/README.md
+!/README-dev.md
+!/docs/
+!/.github/
+!/VERSION
+!/RELEASING.md
+!/LICENSE
+!/PROJECT-HANDOFF.md
+!/Jogar-Fedora
+!/rexlego/
+!/rexlego-installer/
+!/DimensionsModManager-CLI/
+
+# Submodules. Only the gitlink and .gitmodules are tracked, never their
+# contents - but the catch-all above would hide even the gitlink.
+!/rexglue-sdk
+!/DimensionsModManager
+!/DimensionsSaveConverter
+!/xexdump/
+!/tools/
+
+# Deliberately still out, even though they are ours or ours-adjacent:
+#   xenia-canary/            -> NeverCookFirst/Xenia-Seamless-Toypad-Build
+#   LegoToypad/              -> harrysof's project, we only ship his release
+#   research/, rpcs3-ref/    -> clones of other people's code
+#   LD Backups/, xpng/       -> personal backups and artwork scratch
+#   NOTES.md, GIT-SETUP.md   -> local working notes, full of machine paths
+temp_mod/
+mods/
+local_assets/
+saves/
+game.log
+game.log.*
+*.log
+*.[dD][mM][pP]
+/Jogar Dimensions.desktop
+*.[cC][sS][vV]
+*.[iI][sS][oO]
+*.[zZ][iI][pP]
+*.7[zZ]
+*.[rR][aA][rR]
+*.[xX][eE][xX]
+*.[xX][eE][xX][pP]
+*.[dD][aA][tT]
+*.[hH][dD][rR]
+*.[dD][aA][tT]2
+*.[hH][dD][rR]2
+*.[fF][tT]2
+*.[fF][tT]2.json
+*.[dD][dD][sS]
+*.ttf
+*.ttc
+*.otf
+*.wav
+*.ico
+*.nxg_textures
+__pycache__/
+/docs/logo.png
+/docs/logo_new.png
+/rexlego/res/discord_cover.png
+/rexlego/res/gamecontrollerdb.txt
+/tools/assets/dimensions-portal.png
+
+# Local unlock records and achievement assets.
+achievements.json
+achievements.json.*
+achievements-catalog.json
+achievements-catalog.json.*
+achievement-images/
+**/achievements/5752084B.toml*
+achievements-en.toml
+achievements-pt-BR.toml

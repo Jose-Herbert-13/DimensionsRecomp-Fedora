@@ -1,0 +1,258 @@
+--- a/src/system/xobject.cpp
++++ b/src/system/xobject.cpp
+@@ -9,9 +9,11 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <utility>
+ #include <vector>
+ 
+ #include <rex/chrono/clock.h>
++#include <rex/logging.h>
+ #include <rex/stream.h>
+ #include <rex/system/kernel_state.h>
+ #include <rex/system/util/string_utils.h>  // For TranslateAnsiStringAddress
+@@ -28,6 +30,31 @@
+ #include <rex/system/xthread.h>
+ 
+ namespace rex::system {
++namespace {
++
++// Report title-thread waits before continuing to honor an infinite guest wait.
++template <typename Wait, typename Report>
++auto WaitWithMainThreadDiagnostics(std::chrono::milliseconds timeout, Wait wait, Report report) {
++  auto* thread = XThread::IsInThread() ? XThread::GetCurrentThread() : nullptr;
++  auto wait_and_check_title = [&](std::chrono::milliseconds duration) {
++    auto result = wait(duration);
++    XThread::CheckTitleTermination();
++    return result;
++  };
++  if (timeout != std::chrono::milliseconds::max() || !thread || !thread->main_thread()) {
++    return wait_and_check_title(timeout);
++  }
++
++  constexpr auto kDiagnosticDelay = std::chrono::seconds(5);
++  auto result = wait_and_check_title(kDiagnosticDelay);
++  if (result.first == rex::thread::WaitResult::kTimeout) {
++    report(thread->thread_id(), kDiagnosticDelay.count());
++    return wait_and_check_title(timeout);
++  }
++  return result;
++}
++
++}  // namespace
+ 
+ XObject::XObject(Type type) : kernel_state_(nullptr), pointer_ref_count_(1), type_(type) {
+   handles_.reserve(10);
+@@ -213,8 +240,16 @@
+                                 : std::chrono::milliseconds::max();
+ 
+   XThread::CheckTitleTermination();
+-  auto result = rex::thread::Wait(wait_handle, alertable ? true : false, timeout_ms);
+-  XThread::CheckTitleTermination();
++  auto result = WaitWithMainThreadDiagnostics(
++      timeout_ms,
++      [&](auto duration) {
++        return std::pair{rex::thread::Wait(wait_handle, alertable != 0, duration), size_t{0}};
++      },
++      [&](uint32_t thread_id, int64_t seconds) {
++        REXSYS_WARN("Guest wait: tid={:#x} object={:#010x} type={} reason={} alertable={} "
++                    "still unsignaled after {}s",
++                    thread_id, guest_object(), uint32_t(type()), wait_reason, alertable, seconds);
++      }).first;
+   switch (result) {
+     case rex::thread::WaitResult::kSuccess:
+       WaitCallback();
+@@ -273,10 +308,23 @@
+                                 : std::chrono::milliseconds::max();
+ 
+   XThread::CheckTitleTermination();
++  auto wait = WaitWithMainThreadDiagnostics(
++      timeout_ms,
++      [&](auto duration) {
++        return rex::thread::WaitMultiple(wait_handles.data(), wait_handles.size(), !wait_type,
++                                         alertable != 0, duration);
++      },
++      [&](uint32_t thread_id, int64_t seconds) {
++        REXSYS_WARN("Guest wait: tid={:#x} Wait{} reason={} alertable={} still unsignaled "
++                    "after {}s ({} objects)",
++                    thread_id, wait_type ? "Any" : "All", wait_reason, alertable, seconds, count);
++        for (uint32_t i = 0; i < count; ++i) {
++          REXSYS_WARN("Guest wait: object[{}]={:#010x} type={}", i, objects[i]->guest_object(),
++                      uint32_t(objects[i]->type()));
++        }
++      });
+   if (wait_type) {
+-    auto result =
+-        rex::thread::WaitAny(std::move(wait_handles), alertable ? true : false, timeout_ms);
+-    XThread::CheckTitleTermination();
++    auto result = wait;
+     switch (result.first) {
+       case rex::thread::WaitResult::kSuccess:
+         objects[result.second]->WaitCallback();
+@@ -295,9 +343,7 @@
+         return X_STATUS_UNSUCCESSFUL;
+     }
+   } else {
+-    auto result =
+-        rex::thread::WaitAll(std::move(wait_handles), alertable ? true : false, timeout_ms);
+-    XThread::CheckTitleTermination();
++    auto result = wait.first;
+     switch (result) {
+       case rex::thread::WaitResult::kSuccess:
+         for (uint32_t i = 0; i < count; i++) {
+--- a/include/rex/system/xiocompletion.h
++++ b/include/rex/system/xiocompletion.h
+@@ -11,6 +11,8 @@
+  */
+ 
+ #include <queue>
++
++#include <optional>
+ 
+ #include <rex/system/xobject.h>
+ #include <rex/system/xtypes.h>
+@@ -35,7 +37,7 @@
+   void QueueNotification(IONotification& notification);
+ 
+   // Returns true if the wait ended because a notification was received.
+-  bool WaitForNotification(uint64_t wait_ticks, IONotification* notify);
++  bool WaitForNotification(std::optional<int64_t> wait_ticks, IONotification* notify);
+ 
+  private:
+   static const uint32_t kMaxNotifications = 1024;
+--- a/src/system/xiocompletion.cpp
++++ b/src/system/xiocompletion.cpp
+@@ -10,6 +10,11 @@
+  */
+ 
+ #include <rex/system/xiocompletion.h>
++
++#include <algorithm>
++#include <limits>
++
++#include <rex/chrono/clock.h>
+ 
+ namespace rex::system {
+ 
+@@ -27,8 +32,25 @@
+   notification_semaphore_->Release(1, nullptr);
+ }
+ 
+-bool XIOCompletion::WaitForNotification(uint64_t wait_ticks, IONotification* notify) {
+-  auto ms = std::chrono::milliseconds(TimeoutTicksToMs(wait_ticks));
++bool XIOCompletion::WaitForNotification(std::optional<int64_t> wait_ticks,
++                                        IONotification* notify) {
++  auto ms = std::chrono::milliseconds::max();
++  if (wait_ticks) {
++    const int64_t deadline = *wait_ticks;
++    const uint64_t now = deadline > 0 ? rex::chrono::Clock::QueryGuestSystemTime() : 0;
++    uint64_t remaining_ticks = 0;
++    if (deadline < 0) {
++      remaining_ticks = uint64_t{0} - static_cast<uint64_t>(deadline);
++    } else if (static_cast<uint64_t>(deadline) > now) {
++      remaining_ticks = static_cast<uint64_t>(deadline) - now;
++    }
++
++    // Guest time is in 100 ns units. Positive delays below 1 ms still wait.
++    const uint64_t rounded_ms = (remaining_ticks + 9999) / 10000;
++    const auto guest_ms = static_cast<uint32_t>(
++        std::min<uint64_t>(rounded_ms, std::numeric_limits<uint32_t>::max()));
++    ms = std::chrono::milliseconds(rex::chrono::Clock::ScaleGuestDurationMillis(guest_ms));
++  }
+   auto res = rex::thread::Wait(notification_semaphore_.get(), false, ms);
+   if (res == rex::thread::WaitResult::kSuccess) {
+     std::unique_lock<std::mutex> lock(notification_lock_);
+--- a/src/kernel/xboxkrnl/xboxkrnl_io.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_io.cpp
+@@ -11,6 +11,9 @@
+ 
+ // Disable warnings about unused parameters for kernel functions
+ #pragma GCC diagnostic ignored "-Wunused-parameter"
++
++#include <bit>
++#include <optional>
+ 
+ #include <rex/cvar.h>
+ #include <rex/filesystem/device.h>
+@@ -540,11 +543,13 @@
+ 
+   auto port = REX_KERNEL_OBJECTS()->LookupObject<XIOCompletion>(handle);
+   if (!port) {
+-    status = X_STATUS_INVALID_HANDLE;
+-  }
+-
+-  uint64_t timeout_ticks = timeout ? static_cast<uint32_t>(*timeout)
+-                                   : static_cast<uint64_t>(std::numeric_limits<int64_t>::min());
++    return X_STATUS_INVALID_HANDLE;
++  }
++
++  std::optional<int64_t> timeout_ticks;
++  if (timeout) {
++    timeout_ticks = std::bit_cast<int64_t>(static_cast<uint64_t>(*timeout));
++  }
+   XIOCompletion::IONotification notification;
+   if (port->WaitForNotification(timeout_ticks, &notification)) {
+     if (key_context) {
+--- a/src/audio/xma_context.cpp
++++ b/src/audio/xma_context.cpp
+@@ -476,17 +476,28 @@
+       av_context_->channels != static_cast<int>(channels)) {
+     REXAPU_NOISY_DEBUG("XmaContext {}: Codec reinit: rate {} -> {}, channels {} -> {}", id(),
+                        av_context_->sample_rate, sample_rate, av_context_->channels, channels);
++    auto* replacement = avcodec_alloc_context3(av_codec_);
++    if (!replacement) {
++      REXAPU_ERROR("XMA context {}: could not allocate FFmpeg context", id());
++      return -1;
++    }
++
++    replacement->sample_rate = sample_rate;
++    replacement->channels = channels;
++    replacement->flags2 |= AV_CODEC_FLAG2_SKIP_MANUAL;
++
++    const int open_result = avcodec_open2(replacement, av_codec_, nullptr);
++    if (open_result < 0) {
++      char error[AV_ERROR_MAX_STRING_SIZE];
++      av_strerror(open_result, error, sizeof(error));
++      REXAPU_ERROR("XMA context {}: opening FFmpeg failed ({} Hz, {} channels): {} ({})",
++                   id(), sample_rate, channels, error, open_result);
++      avcodec_free_context(&replacement);
++      return -1;
++    }
++
+     avcodec_free_context(&av_context_);
+-    av_context_ = avcodec_alloc_context3(av_codec_);
+-
+-    av_context_->sample_rate = sample_rate;
+-    av_context_->channels = channels;
+-    av_context_->flags2 |= AV_CODEC_FLAG2_SKIP_MANUAL;
+-
+-    if (avcodec_open2(av_context_, av_codec_, NULL) < 0) {
+-      REXAPU_ERROR("XmaContext: Failed to reopen FFmpeg context");
+-      return -1;
+-    }
++    av_context_ = replacement;
+     return 1;
+   }
+   return 0;
+@@ -660,13 +671,17 @@
+ 
+   decoded_frame_.fill(0);
+ 
+-  if (PrepareDecoder(data->sample_rate, bool(data->is_stereo)) == 1) {
++  const int prepare_result = PrepareDecoder(data->sample_rate, bool(data->is_stereo));
++  if (prepare_result > 0) {
+     // Reopening the codec restarts its output; the carried tail belongs to the
+     // old stream.
+     carry_valid_ = false;
+   }
+-  PreparePacket(packet_info.current_frame_size_, padding_start);
+-  const bool decoded = DecodePacket(av_context_, av_packet_, av_frame_);
++  bool decoded = false;
++  if (prepare_result >= 0) {
++    PreparePacket(packet_info.current_frame_size_, padding_start);
++    decoded = DecodePacket(av_context_, av_packet_, av_frame_);
++  }
+   if (decoded) {
+     ConvertFrame(reinterpret_cast<const uint8_t**>(&av_frame_->data), bool(data->is_stereo),
+                  decoded_frame_.data());

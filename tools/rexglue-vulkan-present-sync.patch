@@ -1,0 +1,189 @@
+Backport ReXGlue 18e458195c4cc4658e943080d9f76c06e5b9e0e9 to the pinned SDK.
+Use the second graphics-family Vulkan queue for presentation when available.
+
+--- a/include/rex/ui/vulkan/functions/device_1_0.inc
++++ b/include/rex/ui/vulkan/functions/device_1_0.inc
+@@ -82,6 +82,7 @@
+ XE_UI_VULKAN_FUNCTION(vkResetFences)
+ XE_UI_VULKAN_FUNCTION(vkQueueBindSparse)
+ XE_UI_VULKAN_FUNCTION(vkQueueSubmit)
++XE_UI_VULKAN_FUNCTION(vkQueueWaitIdle)
+ XE_UI_VULKAN_FUNCTION(vkUnmapMemory)
+ XE_UI_VULKAN_FUNCTION(vkUpdateDescriptorSets)
+ XE_UI_VULKAN_FUNCTION(vkWaitForFences)
+--- a/include/rex/ui/vulkan/presenter.h
++++ b/include/rex/ui/vulkan/presenter.h
+@@ -281,7 +281,6 @@
+       ~Submission();
+ 
+       VkSemaphore acquire_semaphore() const { return acquire_semaphore_; }
+-      VkSemaphore present_semaphore() const { return present_semaphore_; }
+       VkCommandPool draw_command_pool() const { return draw_command_pool_; }
+       VkCommandBuffer draw_command_buffer() const { return draw_command_buffer_; }
+ 
+@@ -292,7 +291,6 @@
+ 
+       const VulkanDevice* vulkan_device_;
+       VkSemaphore acquire_semaphore_ = VK_NULL_HANDLE;
+-      VkSemaphore present_semaphore_ = VK_NULL_HANDLE;
+       VkCommandPool draw_command_pool_ = VK_NULL_HANDLE;
+       VkCommandBuffer draw_command_buffer_ = VK_NULL_HANDLE;
+     };
+@@ -415,6 +413,7 @@
+     VkExtent2D swapchain_extent = {};
+     bool swapchain_is_fifo = false;
+     std::vector<VkImage> swapchain_images;
++    std::vector<VkSemaphore> swapchain_present_semaphores;
+     std::vector<SwapchainFramebuffer> swapchain_framebuffers;
+   };
+ 
+--- a/src/ui/vulkan/vulkan_device.cpp
++++ b/src/ui/vulkan/vulkan_device.cpp
+@@ -466,10 +466,6 @@
+     supported_features.sparseResidencyAliased = VK_FALSE;
+   }
+ 
+-  // Prefer using one queue for everything whenever possible for simplicity.
+-  // TODO(Triang3l): Research if separate queues for purposes like composition,
+-  // swapchain image presentation, and sparse binding, may be beneficial.
+-
+   if (first_queue_family_graphics_compute_sparse_binding != UINT32_MAX) {
+     device->queue_family_graphics_compute_ = first_queue_family_graphics_compute_sparse_binding;
+     device->queue_family_sparse_binding_ = first_queue_family_graphics_compute_sparse_binding;
+@@ -478,8 +474,15 @@
+     device->queue_family_sparse_binding_ = first_queue_family_sparse_binding;
+   }
+ 
+-  device->queue_families_[device->queue_family_graphics_compute_].queues.resize(std::max(
+-      size_t(1), device->queue_families_[device->queue_family_graphics_compute_].queues.size()));
++  const uint32_t graphics_family_index = device->queue_family_graphics_compute_;
++  QueueFamily& graphics_family = device->queue_families_[graphics_family_index];
++  // A window-system present can block in the driver. Reserve a second queue
++  // in the same family so it doesn't hold the graphics submission's lock.
++  const bool separate_present_queue =
++      with_gpu_emulation && with_swapchain && graphics_family.may_support_presentation &&
++      queue_families[graphics_family_index].queueCount >= 2;
++  graphics_family.queues.resize(std::max(
++      separate_present_queue ? size_t(2) : size_t(1), graphics_family.queues.size()));
+   if (device->queue_family_sparse_binding_ != UINT32_MAX) {
+     device->queue_families_[device->queue_family_sparse_binding_].queues.resize(std::max(
+         size_t(1), device->queue_families_[device->queue_family_sparse_binding_].queues.size()));
+--- a/src/ui/vulkan/vulkan_presenter.cpp
++++ b/src/ui/vulkan/vulkan_presenter.cpp
+@@ -129,9 +129,6 @@
+     dfn.vkDestroyCommandPool(device, draw_command_pool_, nullptr);
+   }
+ 
+-  if (present_semaphore_ != VK_NULL_HANDLE) {
+-    dfn.vkDestroySemaphore(device, present_semaphore_, nullptr);
+-  }
+   if (acquire_semaphore_ != VK_NULL_HANDLE) {
+     dfn.vkDestroySemaphore(device, acquire_semaphore_, nullptr);
+   }
+@@ -152,14 +149,6 @@
+         "semaphore");
+     return false;
+   }
+-  if (dfn.vkCreateSemaphore(device, &semaphore_create_info, nullptr, &present_semaphore_) !=
+-      VK_SUCCESS) {
+-    REXLOG_ERROR(
+-        "VulkanPresenter: Failed to create a swapchain image presentation "
+-        "semaphore");
+-    return false;
+-  }
+-
+   VkCommandPoolCreateInfo command_pool_create_info;
+   command_pool_create_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+   command_pool_create_info.pNext = nullptr;
+@@ -191,14 +180,6 @@
+ 
+ VulkanPresenter::~VulkanPresenter() {
+   // Destroy the swapchain after its images are not used for drawing anymore.
+-  // This is a confusing part in Vulkan, as vkQueuePresentKHR doesn't signal a
+-  // fence clearly indicating when it's safe to destroy a swapchain, so we
+-  // assume that its lifetime is tracked internally in the WSI. This is also
+-  // done before destroying the semaphore awaited by vkQueuePresentKHR, hoping
+-  // that it will prevent the destruction during the semaphore wait in
+-  // vkQueuePresentKHR execution (or between the vkQueueSubmit semaphore signal
+-  // and the vkQueuePresentKHR semaphore wait).
+-  // This will await completion of all paint submissions also.
+   paint_context_.DestroySwapchainAndVulkanSurface();
+ 
+   // Await completion of the usage of everything before destroying anything
+@@ -988,6 +969,21 @@
+     return SurfacePaintConnectResult::kFailure;
+   }
+ 
++  // Reacquiring a swapchain image guarantees that its previous present wait is done.
++  // A submission fence alone does not cover that wait.
++  VkSemaphoreCreateInfo present_semaphore_info = {};
++  present_semaphore_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
++  paint_context_.swapchain_present_semaphores.reserve(paint_context_.swapchain_images.size());
++  for (size_t i = 0; i < paint_context_.swapchain_images.size(); ++i) {
++    VkSemaphore semaphore;
++    if (dfn.vkCreateSemaphore(device, &present_semaphore_info, nullptr, &semaphore) != VK_SUCCESS) {
++      REXLOG_ERROR("VulkanPresenter: Failed to create a swapchain image presentation semaphore");
++      paint_context_.DestroySwapchainAndVulkanSurface();
++      return SurfacePaintConnectResult::kFailure;
++    }
++    paint_context_.swapchain_present_semaphores.push_back(semaphore);
++  }
++
+   // Create the image views and the framebuffers.
+   assert_true(paint_context_.swapchain_framebuffers.empty());
+   paint_context_.swapchain_framebuffers.reserve(paint_context_.swapchain_images.size());
+@@ -1430,12 +1426,32 @@
+   return swapchain;
+ }
+ 
++namespace {
++
++uint32_t GetPresentQueueIndex(const VulkanDevice& device, uint32_t queue_family_index) {
++  return queue_family_index == device.queue_family_graphics_compute() &&
++                 device.queue_families()[queue_family_index].queues.size() > 1
++             ? 1u
++             : 0u;
++}
++
++}  // namespace
++
+ VkSwapchainKHR VulkanPresenter::PaintContext::PrepareForSwapchainRetirement() {
+   if (swapchain != VK_NULL_HANDLE) {
+     submission_tracker.AwaitAllSubmissionsCompletion();
+   }
+   const VulkanDevice::Functions& dfn = vulkan_device->functions();
+   const VkDevice device = vulkan_device->device();
++  if (swapchain != VK_NULL_HANDLE) {
++    const auto present_queue = vulkan_device->AcquireQueue(
++        present_queue_family, GetPresentQueueIndex(*vulkan_device, present_queue_family));
++    dfn.vkQueueWaitIdle(present_queue.queue());
++  }
++  for (VkSemaphore semaphore : swapchain_present_semaphores) {
++    dfn.vkDestroySemaphore(device, semaphore, nullptr);
++  }
++  swapchain_present_semaphores.clear();
+   for (const SwapchainFramebuffer& framebuffer : swapchain_framebuffers) {
+     dfn.vkDestroyFramebuffer(device, framebuffer.framebuffer, nullptr);
+     dfn.vkDestroyImageView(device, framebuffer.image_view, nullptr);
+@@ -2179,7 +2195,8 @@
+     paint_context_.ui_setup_command_buffer_current_index = SIZE_MAX;
+   }
+   command_buffers[command_buffer_count++] = draw_command_buffer;
+-  VkSemaphore present_semaphore = paint_submission.present_semaphore();
++  VkSemaphore present_semaphore =
++      paint_context_.swapchain_present_semaphores[swapchain_image_index];
+   VkSubmitInfo submit_info;
+   submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+   submit_info.pNext = nullptr;
+@@ -2243,8 +2260,9 @@
+   present_info.pResults = nullptr;
+   VkResult present_result;
+   {
+-    const VulkanDevice::Queue::Acquisition queue_acquisition =
+-        vulkan_device_->AcquireQueue(paint_context_.present_queue_family, 0);
++    const uint32_t present_family = paint_context_.present_queue_family;
++    const VulkanDevice::Queue::Acquisition queue_acquisition = vulkan_device_->AcquireQueue(
++        present_family, GetPresentQueueIndex(*vulkan_device_, present_family));
+     present_result = dfn.vkQueuePresentKHR(queue_acquisition.queue(), &present_info);
+   }
+   switch (present_result) {

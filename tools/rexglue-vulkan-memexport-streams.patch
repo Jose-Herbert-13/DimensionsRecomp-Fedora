@@ -1,0 +1,29 @@
+Gather memory export ranges from the register bank and marker bits used by shaders.
+
+Adapt ReXGlue 2becb163 and c8956785 to the pinned SDK.
+
+--- a/src/graphics/util/draw.cpp
++++ b/src/graphics/util/draw.cpp
+@@ -624,9 +624,8 @@
+     // The shader has eA writes, but no real exports.
+     return;
+   }
+-  uint32_t float_constants_base = shader.type() == xenos::ShaderType::kVertex
+-                                      ? regs.Get<reg::SQ_VS_CONST>().base
+-                                      : regs.Get<reg::SQ_PS_CONST>().base;
++  // The backend uploads vertex constants from c0 and pixel constants from c256.
++  const uint32_t float_constants_base = shader.type() == xenos::ShaderType::kVertex ? 0 : 256;
+   for (uint32_t constant_index : shader.memexport_stream_constants()) {
+     xenos::xe_gpu_memexport_stream_t stream =
+         regs.GetMemExportStream(float_constants_base + constant_index);
+@@ -636,8 +635,8 @@
+     // arbitrarily).
+     // The hardware validates the upper bits of eA according to the
+     // IPR2015-00325 sequencer specification.
+-    if (stream.const_0x1 != 0x1 || stream.const_0x4b0 != 0x4B0 || stream.const_0x96 != 0x96 ||
+-        !stream.index_count) {
++    if ((stream.dword_0 >> 30) != 0x1 || (stream.dword_2 >> 23) != 0x96 ||
++        (stream.dword_3 >> 23) != 0x96 || !stream.index_count) {
+       continue;
+     }
+     const FormatInfo& format_info = *FormatInfo::Get(xenos::TextureFormat(stream.format));

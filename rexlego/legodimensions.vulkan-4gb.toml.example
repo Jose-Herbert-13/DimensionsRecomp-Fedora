@@ -1,0 +1,47 @@
+# Merge these settings into legodimensions.toml beside the executable.
+# Absolute game, update and save paths belong in that file as before.
+
+bind_fullscreen = 'F11'
+
+# Keep console pacing at 30 FPS. Use 0 to remove the host cap.
+frame_rate = '30'
+framerate_limit = 30
+# Prefer host mailbox when available while keeping guest VBlank pacing independent.
+vulkan_prefer_present_mode_mailbox = true
+
+# Keep render-to-texture results visible to the guest CPU on the framebuffer path.
+render_target_path_vulkan = 'fbo'
+vulkan_dynamic_rendering = true
+readback_resolve = 'full'
+
+# Match the title's compatibility settings for guest texture fetches and geometry.
+gpu_allow_invalid_fetch_constants = true
+clear_memory_page_state = false
+execute_unclipped_draw_vs_on_cpu = true
+primitive_processor_cache_min_indices = 4096
+non_seamless_cube_map = true
+readback_memexport_fast = false
+
+# Use the console's original resolution and texture filtering.
+resolution_scale = 1
+present_effect = 'bilinear'
+present_max_output_height = 720
+anisotropic_override = -1
+# Keep the original post-processing pass, including in cinematics.
+depth_of_field = true
+present_fsr_max_upsampling_passes = 1
+
+# These limits cover cached guest textures and use MiB.
+texture_cache_memory_limit_soft = 320
+texture_cache_memory_limit_hard = 576
+texture_cache_memory_limit_soft_lifetime = 20
+vulkan_texture_budget_headroom_mb = 384
+
+# Reuse saved pipelines and let two workers compile new graphics pipelines.
+store_shaders = true
+async_shader_compilation = true
+# Hold the last complete present while an asynchronous draw is pending.
+vulkan_async_skip_incomplete_frames = true
+vulkan_pipeline_creation_threads = 2
+vulkan_pipeline_warmup_limit = 768
+vulkan_driver_pipeline_cache_mb = 64

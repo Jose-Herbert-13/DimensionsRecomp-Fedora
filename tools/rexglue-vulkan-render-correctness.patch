@@ -1,0 +1,166 @@
+Backport Vulkan fixes to the pinned ReXGlue SDK.
+
+Upstream: 902c0a447e5be7b8228fa6cfdbb8d90d7110902d (render pass ownership)
+Upstream: 7226fa5f8222bd65a6c0a459470b3c7c02b50717 (stencil transfers)
+Upstream: 87bf97d2708da929d3cd884f0b04fafdfeb778c5 (gamma transfers)
+Upstream: c760562 (color clear word order only)
+Upstream: f05a1259e9b4ad7cdb01ae4cd56fbe5e53d91f36 (stacked texture sampling)
+Upstream: 6734827886531b4a07b85402fc48ca63b5b55097 (uniform alignment)
+
+--- a/include/rex/graphics/vulkan/command_processor.h
++++ b/include/rex/graphics/vulkan/command_processor.h
+@@ -793,6 +793,8 @@
+   // but in_render_pass_ is true.
+   VkRenderPass current_render_pass_;
+   const VulkanRenderTargetCache::Framebuffer* current_framebuffer_;
++  // Dynamic rendering can share a framebuffer between draw and transfer passes.
++  VkImageView current_transfer_dest_view_ = VK_NULL_HANDLE;
+   bool in_render_pass_ = false;
+ 
+   // Currently bound graphics pipeline, either from the pipeline cache (with
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -3097,7 +3097,8 @@
+ 
+   if (use_dynamic_rendering) {
+     if (in_render_pass_ && current_framebuffer_ == framebuffer &&
+-        current_render_pass_ == VK_NULL_HANDLE) {
++        current_render_pass_ == VK_NULL_HANDLE &&
++        current_transfer_dest_view_ == VK_NULL_HANDLE) {
+       return;
+     }
+   } else {
+@@ -3117,6 +3118,7 @@
+ 
+   current_render_pass_ = use_dynamic_rendering ? VK_NULL_HANDLE : render_pass;
+   current_framebuffer_ = framebuffer;
++  current_transfer_dest_view_ = VK_NULL_HANDLE;
+ 
+   if (use_dynamic_rendering) {
+     VkRenderingAttachmentInfo color_attachments[xenos::kMaxColorRenderTargets];
+@@ -3171,7 +3173,8 @@
+ 
+   if (use_dynamic_rendering) {
+     if (in_render_pass_ && current_framebuffer_ == framebuffer &&
+-        current_render_pass_ == VK_NULL_HANDLE) {
++        current_render_pass_ == VK_NULL_HANDLE &&
++        current_transfer_dest_view_ == transfer_dest_view) {
+       return;
+     }
+   } else {
+@@ -3191,6 +3194,7 @@
+ 
+   current_render_pass_ = use_dynamic_rendering ? VK_NULL_HANDLE : render_pass;
+   current_framebuffer_ = framebuffer;
++  current_transfer_dest_view_ = transfer_dest_view;
+ 
+   if (use_dynamic_rendering) {
+     VkRenderingAttachmentInfo color_attachment = {};
+@@ -3265,6 +3269,7 @@
+   }
+   current_render_pass_ = VK_NULL_HANDLE;
+   current_framebuffer_ = nullptr;
++  current_transfer_dest_view_ = VK_NULL_HANDLE;
+   in_render_pass_ = false;
+ }
+ 
+@@ -5150,6 +5155,7 @@
+     dynamic_stencil_reference_back_update_needed_ = true;
+     current_render_pass_ = VK_NULL_HANDLE;
+     current_framebuffer_ = nullptr;
++    current_transfer_dest_view_ = VK_NULL_HANDLE;
+     in_render_pass_ = false;
+     current_guest_graphics_pipeline_ = VK_NULL_HANDLE;
+     current_external_graphics_pipeline_ = VK_NULL_HANDLE;
+--- a/src/graphics/vulkan/render_target_cache.cpp
++++ b/src/graphics/vulkan/render_target_cache.cpp
+@@ -1315,7 +1315,7 @@
+           uint64_t clear_values[2];
+           clear_values[0] = resolve_info.rb_depth_clear;
+           clear_values[1] =
+-              resolve_info.rb_color_clear | (uint64_t(resolve_info.rb_color_clear_lo) << 32);
++              resolve_info.GetColorClearValue();
+           PerformTransfersAndResolveClears(2, clear_render_targets, clear_transfers_, clear_values,
+                                            &clear_rectangle);
+         }
+@@ -3508,7 +3508,7 @@
+             if (source_color_format != dest_color_format) {
+               // Color space conversion between k_8_8_8_8 and
+               // k_8_8_8_8_GAMMA.
+-              if (dest_color_format != xenos::ColorRenderTargetFormat::k_8_8_8_8) {
++              if (dest_color_format == xenos::ColorRenderTargetFormat::k_8_8_8_8) {
+                 for (uint32_t i = 0; i < 3; ++i) {
+                   source_color[0][i] = LinearToPWLGamma(source_color[0][i], true);
+                 }
+@@ -3733,6 +3733,11 @@
+                                         builder.makeUintConstant(8), builder.makeUintConstant(24));
+         }
+       }
++    }
++    // A stencil-only transfer has no depth texture to supply the tested value.
++    if (packed == spv::NoResult && mode.output == TransferOutput::kStencilBit &&
++        source_stencil[0] != spv::NoResult) {
++      packed = source_stencil[0];
+     }
+     switch (mode.output) {
+       case TransferOutput::kColor: {
+--- a/include/rex/graphics/util/draw.h
++++ b/include/rex/graphics/util/draw.h
+@@ -543,6 +543,13 @@
+     return !IsCopyingDepth() && rb_copy_control.color_clear_enable != 0;
+   }
+ 
++  uint64_t GetColorClearValue() const {
++    // Xenos writes the low word of a 64bpp clear to RB_COLOR_CLEAR_LO.
++    return color_edram_info.format_is_64bpp
++               ? rb_color_clear_lo | (uint64_t(rb_color_clear) << 32)
++               : rb_color_clear;
++  }
++
+   void GetDepthClearShaderConstants(ResolveClearShaderConstants& constants_out) const {
+     assert_true(IsClearingDepth());
+     constants_out.rt_specific.clear_value[0] = rb_depth_clear;
+@@ -556,9 +563,9 @@
+     // Not doing -32...32 to -1...1 clamping here as a hack for k_16_16 and
+     // k_16_16_16_16 blending emulation when using host render targets as it
+     // would be inconsistent with the usual way of clearing with a depth quad.
+-    // TODO(Triang3l): Check which 32-bit portion is in which register.
+-    constants_out.rt_specific.clear_value[0] = rb_color_clear;
+-    constants_out.rt_specific.clear_value[1] = rb_color_clear_lo;
++    const uint64_t clear = GetColorClearValue();
++    constants_out.rt_specific.clear_value[0] = uint32_t(clear);
++    constants_out.rt_specific.clear_value[1] = uint32_t(clear >> 32);
+     constants_out.rt_specific.edram_info = color_edram_info;
+     constants_out.coordinate_info = coordinate_info;
+   }
+--- a/src/graphics/pipeline/shader/spirv_translator_fetch.cpp
++++ b/src/graphics/pipeline/shader/spirv_translator_fetch.cpp
+@@ -2289,7 +2289,7 @@
+               builder_->createNoContractionBinOp(spv::OpFSub, type_float4_, sign_result,
+                                                  lerp_first),
+               lerp_factor);
+-          sign_result = builder_->createNoContractionBinOp(spv::OpFAdd, type_float4_, sign_result,
++          sign_result = builder_->createNoContractionBinOp(spv::OpFAdd, type_float4_, lerp_first,
+                                                            lerp_difference);
+         }
+       }
+--- a/include/rex/graphics/pipeline/shader/spirv_translator.h
++++ b/include/rex/graphics/pipeline/shader/spirv_translator.h
+@@ -223,7 +223,7 @@
+     uint32_t vertex_index_reset;
+     // Number of guest vertices processed by the memexport compute dispatch.
+     uint32_t compute_memexport_vertex_count;
+-    float user_clip_planes[6][4];
++    alignas(16) float user_clip_planes[6][4];
+ 
+     float ndc_scale[3];
+     float point_vertex_diameter_min;
+@@ -241,7 +241,7 @@
+ 
+     // Each byte contains post-swizzle TextureSign values for each of the needed
+     // components of each of the 32 used texture fetch constants.
+-    uint32_t texture_swizzled_signs[8];
++    alignas(16) uint32_t texture_swizzled_signs[8];
+ 
+     // If the imageViewFormatSwizzle portability subset is not supported, the
+     // component swizzle (taking both guest and host swizzles into account) to

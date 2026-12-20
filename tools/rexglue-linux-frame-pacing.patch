@@ -1,0 +1,108 @@
+--- a/src/graphics/command_processor.cpp
++++ b/src/graphics/command_processor.cpp
+@@ -10,10 +10,12 @@
+  */
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <cinttypes>
+ #include <cmath>
+ #include <cstring>
+ #include <string_view>
++#include <thread>
+ 
+ #include <fmt/format.h>
+ 
+@@ -1021,6 +1023,28 @@
+ // Called once per swap, from the GPU thread only, so the deadline can live in a
+ // static the way the frame-time counter above it does.
+ void LimitFramerate() {
++#if REX_PLATFORM_GNU_LINUX
++  using Clock = std::chrono::steady_clock;
++  // Linux can sleep to the whole monotonic deadline without a busy tail.
++  thread_local Clock::time_point next_deadline;
++  thread_local int32_t previous_limit = 0;
++  const int32_t limit = REXCVAR_GET(framerate_limit);
++  if (limit <= 0) {
++    previous_limit = 0;
++    return;
++  }
++  const auto interval = std::chrono::nanoseconds(1'000'000'000 / limit);
++  const auto now = Clock::now();
++  // Reset on rate changes and large overruns, rather than trying to make up
++  // missed slots by releasing a burst of frames after a load or a stall.
++  if (previous_limit != limit || now > next_deadline + interval / 2) {
++    previous_limit = limit;
++    next_deadline = now + interval;
++    return;
++  }
++  std::this_thread::sleep_until(next_deadline);
++  next_deadline += interval;
++#else
+   static uint64_t next_deadline = 0;
+ 
+   const int32_t limit = REXCVAR_GET(framerate_limit);
+@@ -1056,6 +1080,7 @@
+   }
+ 
+   next_deadline += interval;
++#endif
+ }
+ 
+ }  // namespace
+--- a/src/graphics/vulkan/pipeline_cache.cpp
++++ b/src/graphics/vulkan/pipeline_cache.cpp
+@@ -1133,8 +1133,13 @@
+     }
+   }
+ 
++  // The caller may omit a placeholder draw. Never defer draws that export
++  // guest memory, as their results may be needed even on an unpresented frame.
++  const bool writes_guest_memory = vertex_shader->shader().memexport_eM_written() ||
++                                   (pixel_shader && pixel_shader->shader().memexport_eM_written());
+   bool use_async = REXCVAR_GET(async_shader_compilation) && !creation_threads_.empty() &&
+-                   pixel_shader && placeholder_pixel_shader_ != VK_NULL_HANDLE;
++                   pixel_shader && !writes_guest_memory &&
++                   placeholder_pixel_shader_ != VK_NULL_HANDLE;
+   uint8_t async_priority = pipeline_util::kPriorityLowest;
+   if (use_async) {
+     uint32_t bound_rts =
+--- a/src/ui/vulkan/vulkan_presenter.cpp
++++ b/src/ui/vulkan/vulkan_presenter.cpp
+@@ -57,6 +57,9 @@
+ 
+ REXCVAR_DEFINE_BOOL(vulkan_allow_present_mode_immediate, true, "UI/Vulkan",
+                     "Allow immediate present mode (no vsync)");
++
++REXCVAR_DEFINE_BOOL(vulkan_prefer_present_mode_mailbox, false, "UI/Vulkan",
++                    "Prefer mailbox for the host swapchain when the surface supports it");
+ 
+ REXCVAR_DEFINE_BOOL(vulkan_allow_present_mode_mailbox, true, "UI/Vulkan",
+                     "Allow mailbox present mode (triple buffering)");
+@@ -1530,16 +1533,22 @@
+   // reverted along with the D3D12 half - see the comment on Present in
+   // d3d12_presenter.cpp. The presenter shares the guest's queue, and a
+   // vsync-gated present starves the guest.
+-  if (REXCVAR_GET(vulkan_allow_present_mode_immediate) &&
++  const bool mailbox_available =
++      REXCVAR_GET(vulkan_allow_present_mode_mailbox) &&
++      std::find(present_modes.cbegin(), present_modes.cend(), VK_PRESENT_MODE_MAILBOX_KHR) !=
++          present_modes.cend();
++  // Mailbox can replace an image without quantizing the guest to a divisor of
++  // the display refresh. Keep the existing fallback on surfaces without it.
++  const bool prefer_mailbox =
++      REXCVAR_GET(vulkan_prefer_present_mode_mailbox) && mailbox_available;
++  if (!prefer_mailbox && REXCVAR_GET(vulkan_allow_present_mode_immediate) &&
+       std::find(present_modes.cbegin(), present_modes.cend(), VK_PRESENT_MODE_IMMEDIATE_KHR) !=
+           present_modes.cend()) {
+     // Allowing tearing to reduce latency, and possibly variable refresh rate
+     // (though on Windows with borderless fullscreen, GDI copying is used
+     // instead of independent flip, so it's not supported there).
+     swapchain_create_info.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+-  } else if (REXCVAR_GET(vulkan_allow_present_mode_mailbox) &&
+-             std::find(present_modes.cbegin(), present_modes.cend(), VK_PRESENT_MODE_MAILBOX_KHR) !=
+-                 present_modes.cend()) {
++  } else if (mailbox_available) {
+     // Allowing dropping frames to reduce latency, but no tearing.
+     swapchain_create_info.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+   } else if (REXCVAR_GET(vulkan_allow_present_mode_fifo_relaxed) &&

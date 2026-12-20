@@ -1,0 +1,43 @@
+--- a/src/core/memory_posix.cpp
++++ b/src/core/memory_posix.cpp
+@@ -475,14 +475,27 @@
+       return kFileMappingHandleInvalid;
+   }
+   oflag |= O_CREAT;
++#if REX_PLATFORM_LINUX
++  oflag |= O_EXCL;
++#endif
+   auto full_path = MakeShmName(path);
+   int ret = shm_open(full_path.c_str(), oflag, 0777);
+   if (ret < 0) {
+     return kFileMappingHandleInvalid;
+   }
++#if REX_PLATFORM_LINUX
++  // The guest arena is private to this process. Drop its name now so the
++  // kernel can reclaim it even after a hard exit or a crash.
++  if (shm_unlink(full_path.c_str()) != 0) {
++    close(ret);
++    return kFileMappingHandleInvalid;
++  }
++#endif
+   if (rex_ftruncate64(ret, static_cast<off_t>(length)) != 0) {
+     close(ret);
++#if !REX_PLATFORM_LINUX
+     shm_unlink(full_path.c_str());
++#endif
+     return kFileMappingHandleInvalid;
+   }
+   return static_cast<FileMappingHandle>(ret);
+@@ -491,9 +504,11 @@
+ 
+ void CloseFileMappingHandle(FileMappingHandle handle, const std::filesystem::path& path) {
+   close(static_cast<int>(handle));
+-#if !REX_PLATFORM_ANDROID
++#if !REX_PLATFORM_ANDROID && !REX_PLATFORM_LINUX
+   auto full_path = MakeShmName(path);
+   shm_unlink(full_path.c_str());
++#else
++  (void)path;
+ #endif
+ }
+ 

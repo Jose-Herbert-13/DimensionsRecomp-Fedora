@@ -1,0 +1,30 @@
+Choose the SDL3 downmix from the default playback format before opening the stream.
+
+--- a/src/audio/sdl/sdl_audio_driver.cpp
++++ b/src/audio/sdl/sdl_audio_driver.cpp
+@@ -54,7 +54,15 @@
+   desired_spec.freq = frame_frequency_;
+   desired_spec.format = SDL_AUDIO_F32LE;
+   desired_spec.channels = frame_channels_;
+-  sdl_device_channels_ = frame_channels_;
++  // Opening a PipeWire stream can change the format SDL reports for the device.
++  // Choose the stereo fold from the endpoint's preferred layout before requesting a stream.
++  SDL_AudioSpec preferred_spec = {};
++  const bool has_preferred_spec =
++      SDL_GetAudioDeviceFormat(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &preferred_spec, nullptr);
++  if (has_preferred_spec && preferred_spec.channels <= 2) {
++    desired_spec.channels = 2;
++  }
++  sdl_device_channels_ = desired_spec.channels;
+   sdl_stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &desired_spec,
+                                           SDLCallback, this);
+   if (!sdl_stream_) {
+@@ -75,7 +83,7 @@
+ 
+   // A 1-channel device gets the stereo fold too, then SDL collapses to mono.
+   // Handing it a 6ch stream instead would use SDL's own downmix.
+-  if (obtained_spec.channels <= 2) {
++  if (sdl_device_channels_ != 2 && obtained_spec.channels <= 2) {
+     SDL_DestroyAudioStream(sdl_stream_);
+     sdl_stream_ = nullptr;
+     desired_spec.channels = 2;

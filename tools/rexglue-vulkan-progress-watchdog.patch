@@ -1,0 +1,262 @@
+--- a/src/ui/vulkan/vulkan_presenter.cpp
++++ b/src/ui/vulkan/vulkan_presenter.cpp
+@@ -10,12 +10,18 @@
+  */
+ 
+ #include <algorithm>
++#include <array>
+ #include <atomic>
++#include <chrono>
++#include <condition_variable>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cmath>
+ #include <cstring>
+ #include <memory>
++#include <mutex>
++#include <system_error>
++#include <thread>
+ #include <utility>
+ #include <vector>
+ 
+@@ -58,9 +64,143 @@
+ REXCVAR_DEFINE_BOOL(vulkan_allow_present_mode_fifo_relaxed, true, "UI/Vulkan",
+                     "Allow FIFO relaxed present mode");
+ 
++
++REXCVAR_DEFINE_BOOL(vulkan_progress_watchdog, true, "UI/Vulkan",
++                    "Log stalled Vulkan presentation and guest output operations");
++
+ namespace rex {
+ namespace ui {
+ namespace vulkan {
++
++
++namespace {
++
++// Keep the observer off the rendering threads: a driver call can block before
++// it gets a chance to return a VkResult. Only active work is watched, so an
++// idle or minimized window with no work in flight does not trip the watchdog.
++class VulkanProgressWatchdog {
++ public:
++  enum class Path : size_t { kPresent, kGuestOutput, kCount };
++
++  class Operation {
++   public:
++    Operation(Path path, uint64_t submission, const char* stage)
++        : watchdog_(REXCVAR_GET(vulkan_progress_watchdog) ? &Get() : nullptr), path_(path) {
++      if (watchdog_) {
++        watchdog_->Begin(path_, submission, stage);
++      }
++    }
++
++    Operation(const Operation&) = delete;
++    Operation& operator=(const Operation&) = delete;
++
++    ~Operation() {
++      if (watchdog_) {
++        watchdog_->End(path_, presented_);
++      }
++    }
++
++    void Stage(const char* stage) {
++      if (watchdog_) {
++        std::lock_guard lock(watchdog_->mutex_);
++        watchdog_->operations_[size_t(path_)].stage = stage;
++      }
++    }
++
++    void Presented() { presented_ = true; }
++
++   private:
++    VulkanProgressWatchdog* watchdog_;
++    Path path_;
++    bool presented_ = false;
++  };
++
++ private:
++  using Clock = std::chrono::steady_clock;
++  using Milliseconds = std::chrono::milliseconds;
++  static constexpr auto kWarningDelay = std::chrono::seconds(3);
++  static constexpr auto kPollPeriod = Milliseconds(250);
++  static constexpr std::array<const char*, size_t(Path::kCount)> kPathNames{
++      "swapchain presentation", "guest output"};
++
++  struct Activity {
++    Clock::time_point started{};
++    const char* stage = nullptr;
++    uint64_t submission = 0;
++    bool warned = false;
++  };
++
++  static VulkanProgressWatchdog& Get() {
++    static VulkanProgressWatchdog watchdog;
++    return watchdog;
++  }
++
++  VulkanProgressWatchdog() {
++    try {
++      monitor_ = std::jthread([this](std::stop_token stop) { Observe(stop); });
++    } catch (const std::system_error& error) {
++      REXLOG_WARN("Vulkan progress watchdog unavailable: {}", error.what());
++    }
++  }
++
++  void Begin(Path path, uint64_t submission, const char* stage) {
++    std::lock_guard lock(mutex_);
++    operations_[size_t(path)] = {Clock::now(), stage, submission};
++  }
++
++  void End(Path path, bool presented) {
++    std::lock_guard lock(mutex_);
++    operations_[size_t(path)] = {};
++    if (presented) {
++      last_present_ = Clock::now();
++      ++presented_count_;
++    }
++  }
++
++  void Observe(std::stop_token stop) {
++    while (!stop.stop_requested()) {
++      std::unique_lock lock(mutex_);
++      wake_.wait_for(lock, stop, kPollPeriod, [] { return false; });
++      if (stop.stop_requested()) {
++        return;
++      }
++      const auto now = Clock::now();
++      const auto last_present_ms =
++          presented_count_ ? std::chrono::duration_cast<Milliseconds>(now - last_present_).count()
++                           : -1;
++      const auto presented_count = presented_count_;
++      std::array<Activity, size_t(Path::kCount)> warnings{};
++      for (size_t i = 0; i < operations_.size(); ++i) {
++        auto& activity = operations_[i];
++        if (activity.stage && !activity.warned && now - activity.started >= kWarningDelay) {
++          activity.warned = true;
++          warnings[i] = activity;
++        }
++      }
++      lock.unlock();
++      for (size_t i = 0; i < warnings.size(); ++i) {
++        const auto& warning = warnings[i];
++        if (warning.stage) {
++          REXLOG_WARN("Vulkan progress watchdog: {} pending for {} ms at {} "
++                      "(submission {}, accepted presents {}, last accepted present age {} ms)",
++                      kPathNames[i],
++                      std::chrono::duration_cast<Milliseconds>(now - warning.started).count(),
++                      warning.stage, warning.submission, presented_count, last_present_ms);
++        }
++      }
++    }
++  }
++
++  std::mutex mutex_;
++  std::condition_variable_any wake_;
++  std::array<Activity, size_t(Path::kCount)> operations_{};
++  Clock::time_point last_present_{};
++  uint64_t presented_count_ = 0;
++  // Destroyed first, so the observer stops before its state is released.
++  std::jthread monitor_;
++};
++
++}  // namespace
+ 
+ #if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
+ namespace {
+@@ -1053,14 +1193,20 @@
+     return false;
+   }
+ 
++  VulkanProgressWatchdog::Operation progress(
++      VulkanProgressWatchdog::Path::kGuestOutput,
++      guest_output_image_refresher_submission_tracker_.GetCurrentSubmission(),
++      "guest output image preparation");
+   GuestOutputImageInstance& image_instance = guest_output_images_[mailbox_index];
+   if (image_instance.image && (image_instance.image->extent().width != frontbuffer_width ||
+                                image_instance.image->extent().height != frontbuffer_height)) {
++    progress.Stage("guest output fence wait");
+     guest_output_image_refresher_submission_tracker_.AwaitSubmissionCompletion(
+         image_instance.last_refresher_submission);
+     image_instance.image.reset();
+   }
+   if (!image_instance.image) {
++    progress.Stage("guest output image allocation");
+     std::unique_ptr<GuestOutputImage> new_image =
+         GuestOutputImage::Create(vulkan_device_, frontbuffer_width, frontbuffer_height);
+     if (!new_image) {
+@@ -1072,6 +1218,7 @@
+   VulkanGuestOutputRefreshContext context(is_8bpc_out_ref, image_instance.image->image(),
+                                           image_instance.image->view(), image_instance.version,
+                                           image_instance.ever_successfully_refreshed);
++  progress.Stage("guest render callback");
+   bool refresher_succeeded = refresher(context);
+   if (refresher_succeeded) {
+     image_instance.ever_successfully_refreshed = true;
+@@ -1087,6 +1234,7 @@
+   // "Fence signal operations that are defined by vkQueueSubmit additionally
+   //  include in the first synchronization scope all commands that occur earlier
+   //  in submission order."
++  progress.Stage("guest output queue submission");
+   const VulkanDevice::Functions& dfn = vulkan_device_->functions();
+   {
+     VulkanSubmissionTracker::FenceAcquisition fence_acqusition(
+@@ -1554,6 +1702,9 @@
+   // the GPU.
+   uint64_t current_paint_submission_index =
+       paint_context_.submission_tracker.GetCurrentSubmission();
++  VulkanProgressWatchdog::Operation progress(VulkanProgressWatchdog::Path::kPresent,
++                                             current_paint_submission_index,
++                                             "presentation fence wait");
+   uint64_t paint_submission_count = uint64_t(paint_context_.submissions.size());
+   if (current_paint_submission_index >= paint_submission_count) {
+     paint_context_.submission_tracker.AwaitSubmissionCompletion(current_paint_submission_index -
+@@ -1565,6 +1716,7 @@
+   const VulkanDevice::Functions& dfn = vulkan_device_->functions();
+   const VkDevice device = vulkan_device_->device();
+ 
++  progress.Stage("presentation command recording");
+   VkCommandPool draw_command_pool = paint_submission.draw_command_pool();
+   if (dfn.vkResetCommandPool(device, draw_command_pool, 0) != VK_SUCCESS) {
+     REXLOG_ERROR(
+@@ -1590,12 +1742,14 @@
+ 
+   VkSemaphore acquire_semaphore = paint_submission.acquire_semaphore();
+   uint32_t swapchain_image_index;
++  progress.Stage("vkAcquireNextImageKHR");
+   VkResult acquire_result =
+       dfn.vkAcquireNextImageKHR(device, paint_context_.swapchain, UINT64_MAX, acquire_semaphore,
+                                 VK_NULL_HANDLE, &swapchain_image_index);
+   switch (acquire_result) {
+     case VK_SUCCESS:
+     case VK_SUBOPTIMAL_KHR:
++      progress.Stage("presentation command recording");
+       break;
+     case VK_ERROR_DEVICE_LOST:
+       REXLOG_ERROR(
+@@ -2195,6 +2349,7 @@
+     paint_context_.ui_setup_command_buffer_current_index = SIZE_MAX;
+   }
+   command_buffers[command_buffer_count++] = draw_command_buffer;
++  progress.Stage("presentation queue submission");
+   VkSemaphore present_semaphore =
+       paint_context_.swapchain_present_semaphores[swapchain_image_index];
+   VkSubmitInfo submit_info;
+@@ -2249,6 +2404,7 @@
+     }
+   }
+ 
++  progress.Stage("vkQueuePresentKHR");
+   VkPresentInfoKHR present_info;
+   present_info.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+   present_info.pNext = nullptr;
+@@ -2267,8 +2423,10 @@
+   }
+   switch (present_result) {
+     case VK_SUCCESS:
++      progress.Presented();
+       return PaintResult::kPresented;
+     case VK_SUBOPTIMAL_KHR:
++      progress.Presented();
+       return PaintResult::kPresentedSuboptimal;
+     case VK_ERROR_DEVICE_LOST:
+       REXLOG_ERROR(
