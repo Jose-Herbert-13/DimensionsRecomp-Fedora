@@ -44,7 +44,7 @@
 
 **Instalação automática.** Abra **Jogar Dimensions** no menu de aplicativos e selecione a ISO do seu disco Xbox 360 e o arquivo original do **Title Update 23** (STFS, normalmente sem extensão). Os botões **Pasta** também aceitam conteúdo já extraído. O launcher extrai os arquivos localmente, reutiliza a extração nas próximas execuções, chama o `dnf` para as dependências faltantes e compila o jogo com Vulkan e SDL3. Também aplica o perfil para 4 GB de VRAM e prepara o PT-BR se a base estiver disponível em `temp_mod/`. Os arquivos de origem são lidos diretamente. A extração ocupa espaço adicional e fica junto dos saves e de `instalacao.log`, em `~/.local/share/dimensions-recompiled/` por padrão.
 
-Baixe o [RPM do launcher](releases/dimensions-recompiled-launcher-0.1.38-1.fc44.x86_64.rpm) e instale-o com `sudo dnf install ./dimensions-recompiled-launcher-*.rpm` na pasta do arquivo. O pacote já instala **Jogar Dimensions** no menu. Abra o aplicativo e forneça a ISO e o TU23 na primeira configuração. Para fornecer a tradução local com o RPM instalado, execute `dimensions-recompiled --menu --ptbr "/caminho/TEXT.CSV"`. Para criar o RPM a partir do clone, instale `rpm-build` e execute `./tools/build-fedora-rpm.sh`.
+Baixe o [RPM do launcher](releases/dimensions-recompiled-launcher-0.1.38-1.fc44.x86_64.rpm) e instale-o com `sudo dnf install ./dimensions-recompiled-launcher-0.1.38-1.fc44.x86_64.rpm` na pasta do arquivo. O pacote já instala **Jogar Dimensions** no menu. Abra o aplicativo e forneça a ISO e o TU23 na primeira configuração. Para fornecer a tradução local com o RPM instalado, execute `dimensions-recompiled --menu --ptbr "/caminho/TEXT.CSV"`. Para criar o RPM a partir do clone, instale `rpm-build` e execute `./tools/build-fedora-rpm.sh`.
 
 Pelo terminal, use `./Jogar-Fedora --disco "/caminho/disco.iso" --tu23 "/caminho/tu00000003_00000000"`. Passe `--ptbr "/caminho/TEXT.CSV"` para usar outra base, `--so-instalar` para preparar sem abrir ou `--reconfigurar` para reaplicar a tradução após editar o CSV de revisão indicado pelo launcher. Para adicionar a janela ao menu, execute `./Jogar-Fedora --criar-atalho "${XDG_DATA_HOME:-$HOME/.local/share}/applications/dimensions-recompiled.desktop"`.
 
@@ -65,6 +65,26 @@ Em **Controles → Teclado → Abrir / fechar Toy Pad**, escolha outra tecla. A 
 Busque por nome, mundo ou habilidade e filtre por personagens ou veículos. O launcher reconhece o clone em `../toypad/LD-ToyPad-Emulator/` e usa o catálogo diretamente. Também é possível colocar `charactermap.json` e `tokenmap.json` em `~/.local/share/dimensions-recompiled/toypad-catalog/`. [Catálogo do LD-ToyPad-Emulator](https://github.com/Berny23/LD-ToyPad-Emulator/tree/master/server/json)
 
 O launcher importa os retratos do disco, da atualização e dos DLCs instalados para a pasta local `toypad-game-images/`. Para usar imagens próprias, coloque PNGs de até 256 × 256 com o ID do modelo no nome, como `1.png` para Batman e `1006.png` para o Batmóvel, em `server/images/` no clone ou em `~/.local/share/dimensions-recompiled/toypad-images/`. O painel usa iniciais quando o modelo não tem retrato nos arquivos instalados. Os arquivos ficam locais.
+
+### Mover uma instalação existente
+
+Feche o jogo e o launcher. Para guardar a instalação em outra pasta, mova o diretório de dados inteiro, que contém o jogo, os saves, os DLCs, os mods e as configurações. Os comandos abaixo usam `~/Documentos/Jogos/LEGO Dimensions` como destino. Troque o valor de `destino` se preferir outra pasta. Escolha um nome que ainda esteja livre.
+
+```bash
+(
+  set -eu
+  origem="${XDG_DATA_HOME:-$HOME/.local/share}/dimensions-recompiled"
+  destino="$HOME/Documentos/Jogos/LEGO Dimensions"
+  test -d "$origem" && test ! -L "$origem" || exit 1
+  test ! -e "$destino" && test ! -L "$destino" || exit 1
+  mkdir -p -- "$(dirname -- "$destino")"
+  mv -T --no-clobber -- "$origem" "$destino"
+  test ! -e "$origem" && test -d "$destino"
+  ln -sT -- "$destino" "$origem"
+)
+```
+
+O link simbólico no caminho original mantém as referências gravadas na configuração. Abra **Jogar Dimensions** pelo mesmo atalho. Para quem está instalando do zero, a pasta padrão continua sendo `~/.local/share/dimensions-recompiled/`.
 
 **Instalação manual**
 
@@ -91,7 +111,7 @@ A interface nativa usa uma fonte do sistema com cobertura de acentos e cedilha n
 
 **Automatic setup.** Open **Jogar Dimensions** from the application menu and select your Xbox 360 disc ISO and the original **Title Update 23** file (an STFS package, usually with no extension). The **Pasta** buttons also accept extracted folders. The launcher extracts and reuses local copies, uses `dnf` for missing dependencies, and builds the game with Vulkan and SDL3. It applies the 4 GB VRAM profile and prepares the PT-BR mod if the community translation is available in `temp_mod/`. Extraction requires additional disk space. Extracted files, saves, and `instalacao.log` are in `~/.local/share/dimensions-recompiled/` by default.
 
-Download the [launcher RPM](releases/dimensions-recompiled-launcher-0.1.38-1.fc44.x86_64.rpm) and run `sudo dnf install ./dimensions-recompiled-launcher-*.rpm` from the directory containing it. The package adds **Jogar Dimensions** to the application menu. Open it and provide the ISO and TU23 during first setup. To supply a local translation with the installed RPM, run `dimensions-recompiled --menu --ptbr "/path/to/TEXT.CSV"`. To build the RPM from a clone, install `rpm-build` and run `./tools/build-fedora-rpm.sh`.
+Download the [launcher RPM](releases/dimensions-recompiled-launcher-0.1.38-1.fc44.x86_64.rpm) and run `sudo dnf install ./dimensions-recompiled-launcher-0.1.38-1.fc44.x86_64.rpm` from the directory containing it. The package adds **Jogar Dimensions** to the application menu. Open it and provide the ISO and TU23 during first setup. To supply a local translation with the installed RPM, run `dimensions-recompiled --menu --ptbr "/path/to/TEXT.CSV"`. To build the RPM from a clone, install `rpm-build` and run `./tools/build-fedora-rpm.sh`.
 
 For terminal setup, run `./Jogar-Fedora --disco "/path/to/disc.iso" --tu23 "/path/to/tu00000003_00000000"`. Pass `--ptbr "/path/to/TEXT.CSV"` for another base translation, `--so-instalar` to prepare without starting the game, or `--reconfigurar` to reapply the translation after editing the review CSV printed by the launcher. To add the window to the application menu, run `./Jogar-Fedora --criar-atalho "${XDG_DATA_HOME:-$HOME/.local/share}/applications/dimensions-recompiled.desktop"`.
 
@@ -112,6 +132,26 @@ Set a different key under **Controles → Teclado → Abrir / fechar Toy Pad** o
 Search by name, world, or ability and filter by characters or vehicles. The launcher reads the catalog from a clone at `../toypad/LD-ToyPad-Emulator/`. You can also place `charactermap.json` and `tokenmap.json` in `~/.local/share/dimensions-recompiled/toypad-catalog/`. [LD-ToyPad-Emulator catalog](https://github.com/Berny23/LD-ToyPad-Emulator/tree/master/server/json)
 
 The launcher imports portraits from the local disc, update, and installed DLC into `toypad-game-images/`. To use your own piece images, name PNGs up to 256 × 256 by model ID, such as `1.png` for Batman and `1006.png` for the Batmobile. Put them in the clone's `server/images/` directory or under `~/.local/share/dimensions-recompiled/toypad-images/`. Pieces use initials when their model has no portrait in the installed data. Image files stay local.
+
+### Move an existing installation
+
+Close the game and launcher. To store an existing installation elsewhere, move the entire data directory, including the game, saves, DLC, mods, and settings. The commands below use `~/Documents/Games/LEGO Dimensions` as the destination. Change `destination` to use a different folder. Choose an unused path.
+
+```bash
+(
+  set -eu
+  source="${XDG_DATA_HOME:-$HOME/.local/share}/dimensions-recompiled"
+  destination="$HOME/Documents/Games/LEGO Dimensions"
+  test -d "$source" && test ! -L "$source" || exit 1
+  test ! -e "$destination" && test ! -L "$destination" || exit 1
+  mkdir -p -- "$(dirname -- "$destination")"
+  mv -T --no-clobber -- "$source" "$destination"
+  test ! -e "$source" && test -d "$destination"
+  ln -sT -- "$destination" "$source"
+)
+```
+
+The symbolic link at the original path keeps the paths saved in the configuration working. Open **Jogar Dimensions** from the same shortcut. First-time installations use `~/.local/share/dimensions-recompiled/` by default.
 
 **Manual setup**
 
