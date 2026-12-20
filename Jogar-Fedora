@@ -220,6 +220,11 @@ def unpack_tu23(source, destination, cache, log, *, graphical=False):
     if source.stat().st_size > shutil.disk_usage(destination).free:
         raise SetupError("Falta espaço para extrair o TU23.")
     packages(graphical=graphical)
+    importer = build_stfs_importer(cache, log)
+    run(importer, source, destination, log=log)
+
+
+def build_stfs_importer(cache, log):
     project = cache / "tu23-source"
     project.mkdir(parents=True, exist_ok=True)
     for name in ("Tu23Import.csproj", "Program.cs"):
@@ -227,7 +232,83 @@ def unpack_tu23(source, destination, cache, log, *, graphical=False):
     binaries = cache / "tu23-import"
     run("dotnet", "publish", project / "Tu23Import.csproj", "-c", "Release", "-o", binaries,
         f"-p:InstallerSources={ROOT / 'rexlego-installer'}", log=log)
-    run(binaries / "Tu23Import", source, destination, log=log)
+    return binaries / "Tu23Import"
+
+
+def install_dlc(folder, saves, cache, log, *, graphical=False):
+    folder = locator(folder)
+    if not folder.is_dir():
+        raise SetupError(f"Selecione a pasta que contém os pacotes STFS extraídos do ZIP ou 7z: {folder}")
+    sources = {}
+    for parent, _, filenames in os.walk(folder):
+        for filename in filenames:
+            if not re.fullmatch(r"[0-9a-fA-F]{42}", filename):
+                continue
+            source = Path(parent) / filename
+            if source.is_symlink() or not source.is_file():
+                continue
+            name = filename.upper()
+            if name in sources:
+                raise SetupError(f"Há mais de um arquivo para o DLC {name}.")
+            sources[name] = source
+    if not sources:
+        raise SetupError("Nenhum pacote STFS encontrado. Extraia o ZIP ou 7z e preserve os nomes originais dos pacotes.")
+
+    root = saves / "0000000000000000" / f"{DISC_IDENTITY[0]:08X}"
+    payloads, headers = root / "00000002", root / "Headers" / "00000002"
+    payloads.mkdir(parents=True, exist_ok=True)
+    headers.mkdir(parents=True, exist_ok=True)
+    installed = skipped = 0
+    failures = []
+    importer = None
+    with install_progress(graphical, log):
+        for name, source in sorted(sources.items()):
+            payload, header = payloads / name, headers / f"{name}.header"
+            if payload.is_symlink() or header.is_symlink():
+                failures.append(f"{name}: o destino é um link simbólico.")
+                continue
+            if payload.is_dir() and header.is_file() and header.stat().st_size == 0x14C:
+                skipped += 1
+                continue
+            if payload.exists() or (header.exists() and not header.is_file()):
+                failures.append(f"{name}: existe uma instalação incompleta nesse destino.")
+                continue
+            try:
+                if source.stat().st_size > shutil.disk_usage(root).free:
+                    raise SetupError("Falta espaço em disco para extrair este pacote.")
+                if importer is None:
+                    if not shutil.which("dotnet"):
+                        packages(graphical=graphical, required_packages=("dotnet-sdk-8.0",))
+                    importer = build_stfs_importer(cache, log)
+                source_version = media_version(source)
+                with tempfile.TemporaryDirectory(dir=root, prefix=".dlc-") as staging:
+                    staged_payload = Path(staging) / "payload"
+                    staged_payload.mkdir()
+                    staged_header = Path(staging) / "content.header"
+                    run(importer, "--dlc", source, staged_payload, staged_header, log=log)
+                    if media_version(source) != source_version:
+                        raise SetupError("O arquivo de origem mudou durante a extração.")
+                    # Install the header first. If interrupted, the next run
+                    # can complete the package when the staged header matches.
+                    if header.is_file():
+                        if header.stat().st_size != 0x14C or header.read_bytes() != staged_header.read_bytes():
+                            raise SetupError("Os metadados existentes são diferentes dos deste pacote.")
+                    else:
+                        staged_header.rename(header)
+                    staged_payload.rename(payload)
+                installed += 1
+            except (OSError, SetupError) as error:
+                if importer is None:
+                    raise
+                failures.append(f"{name}: {error}")
+
+    summary = f"DLCs instalados: {installed}. Já instalados: {skipped}."
+    say(summary)
+    if failures:
+        with log.open("a", encoding="utf-8") as output:
+            print("\n".join(failures), file=output)
+        raise SetupError(f"{summary} Falhas: {len(failures)}. {failures[0]} Detalhes em {log}.")
+    return summary
 
 
 def imported_source(source, version, kind, data, cache, log, *, graphical=False):
@@ -277,10 +358,10 @@ def stage_inputs(destination, disc, update):
     return disc_root, update_root
 
 
-def packages(*, graphical=False):
+def packages(*, graphical=False, required_packages=PACKAGES):
     listing = subprocess.run(["rpm", "-qa", "--qf", "%{NAME}\n"], check=True,
                              text=True, capture_output=True)
-    missing = sorted(set(PACKAGES) - set(listing.stdout.splitlines()))
+    missing = sorted(set(required_packages) - set(listing.stdout.splitlines()))
     if missing:
         if graphical:
             if not shutil.which("pkexec"):
@@ -547,11 +628,13 @@ def launch(args, data, cache):
     play = data / "jogo"
     binary, config = play / "legodimensions", play / "legodimensions.toml"
     disc_input, update_input = args.disco, args.tu23
+    dlc_folder, dlc_only = args.dlc, args.dlc_only
+    log = data / "instalacao.log"
     open_toy_pad = getattr(args, "toypad", False)
     saved_disc, saved_update = paths.get("disc"), paths.get("update")
     disc_cache = cached_version(data, paths, "disc", "disco")
     update_cache = cached_version(data, paths, "update", "tu23")
-    if getattr(args, "menu", False) and (os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")):
+    if not dlc_only and args.menu and (os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")):
         try:
             from tools.launcher_window import choose_sources
             from tools.launcher_achievements import show_achievements
@@ -583,12 +666,24 @@ def launch(args, data, cache):
                 except (OSError, ValueError):
                     status.set_text("Não foi possível ler a configuração das conquistas.")
 
-            disc_input, update_input, show_toy_pad = choose_sources(
-                disc_input or saved_disc, update_input or saved_update, binary.is_file(),
-                cached_sources, controls=open_controls, achievements=open_achievements)
-            open_toy_pad = open_toy_pad or show_toy_pad
+            disc_input, update_input, dlc_folder, action = choose_sources(
+                disc_input or saved_disc, update_input or saved_update, binary.is_file() and config.is_file(),
+                cached_sources, controls=open_controls, achievements=open_achievements, dlc=dlc_folder)
+            dlc_only = action == "dlc"
+            open_toy_pad = open_toy_pad or action == "toypad"
         except (ImportError, ValueError):
             pass  # Other desktops may only have the Zenity picker.
+    if dlc_only:
+        if not binary.is_file() or not config.is_file():
+            raise SetupError("Instale o jogo antes de usar a opção de instalar somente DLCs.")
+        configuration = tomllib.loads(config.read_text())
+        saves = play / Path(configuration.get("user_data_root") or data / "saves")
+        summary = install_dlc(dlc_folder, saves, cache, log, graphical=args.menu)
+        prepare_toy_pad_images(config, data)
+        if args.menu and gui():
+            subprocess.run(["zenity", "--info", "--no-markup", "--title=DLCs", "--text", summary],
+                           check=False)
+        return
     disc_source = input_source(disc_input, saved_disc,
                                "Selecione a ISO ou a pasta extraída do disco", disc_cache)
     update_source = input_source(update_input, saved_update,
@@ -602,7 +697,6 @@ def launch(args, data, cache):
                  "base": str(base) if base else None}
     versions = {"disc_version": source_version(disc_source, saved_disc, disc_cache),
                 "update_version": source_version(update_source, saved_update, update_cache)}
-    log = data / "instalacao.log"
     signature.update({name: value for name, value in versions.items() if value is not None})
     ready = (binary.is_file() and config.is_file() and state.get("ready")
              and all(state.get(key) == signature.get(key) for key in (*signature, *versions)))
@@ -657,6 +751,9 @@ def launch(args, data, cache):
         defaults.update({"frame_rate": quote("30"), "framerate_limit": "30"})
     if defaults:
         settings(config, defaults)
+    if dlc_folder is not None:
+        saves = play / Path(configuration.get("user_data_root") or data / "saves")
+        install_dlc(dlc_folder, saves, cache, log, graphical=args.menu)
     prepare_toy_pad_images(config, data)
     if args.so_instalar:
         say(f"Instalação pronta em {play}")
@@ -679,6 +776,9 @@ def cli():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--disco", type=Path, help="ISO Xbox 360 ou pasta extraída do disco")
     parser.add_argument("--tu23", type=Path, help="arquivo STFS ou pasta extraída do Title Update 23")
+    parser.add_argument("--dlc", type=Path, metavar="PASTA", help="pasta com os pacotes STFS dos DLCs")
+    parser.add_argument("--somente-dlc", dest="dlc_only", action="store_true",
+                        help="importa --dlc em uma instalação existente sem abrir o jogo")
     parser.add_argument("--instalador-oficial", type=Path,
                         help="instalador oficial 0.1.38 local para obter os arquivos extras")
     parser.add_argument("--ptbr", type=Path, help="TEXT.CSV da tradução PT-BR")
@@ -689,6 +789,8 @@ def cli():
     parser.add_argument("--toypad", action="store_true", help="abre o jogo com o painel do Toy Pad")
     parser.add_argument("--menu", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.dlc_only and args.dlc is None:
+        parser.error("--somente-dlc requer --dlc PASTA")
     try:
         return main(args) or 0
     except (KeyboardInterrupt, EOFError):

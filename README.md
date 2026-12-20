@@ -50,7 +50,7 @@
 - **Title Update 23 (obrigatório).** Use o TU23 para o Media ID `72B1DD2A`, normalmente chamado `tu00000003_00000000`. O TU24 pode ter o mesmo nome de arquivo. O launcher verifica a versão pelo hash de `Default.xexp`. [Tópico do TU23 no Digiex](https://digiex.net/threads/lego-dimensions-xbox-360-title-update-23-download-media-id-72b1dd2a.16623/)
 - **DLCs (opcionais).** Os pacotes são necessários apenas para as respectivas expansões. Para a atualização do jogo, use o TU23 indicado acima. [Lista dos 30 pacotes no Digiex](https://digiex.net/threads/lego-dimensions-free-dlc.16209/)
 
-Baixe o [RPM do launcher](releases/dimensions-recompiled-launcher-0.1.38-2.fc44.x86_64.rpm) e instale-o com `sudo dnf install ./dimensions-recompiled-launcher-0.1.38-2.fc44.x86_64.rpm` na pasta do arquivo. O pacote já instala **Jogar Dimensions** no menu. Abra o aplicativo e forneça a ISO e o TU23 na primeira configuração. Para fornecer a tradução local com o RPM instalado, execute `dimensions-recompiled --menu --ptbr "/caminho/TEXT.CSV"`. Para criar o RPM a partir do clone, instale `rpm-build` e execute `./tools/build-fedora-rpm.sh`.
+Baixe o [RPM do launcher](releases/dimensions-recompiled-launcher-0.1.38-3.fc44.x86_64.rpm) e instale-o com `sudo dnf install ./dimensions-recompiled-launcher-0.1.38-3.fc44.x86_64.rpm` na pasta do arquivo. O pacote já instala **Jogar Dimensions** no menu. Abra o aplicativo e forneça a ISO e o TU23 na primeira configuração. Para fornecer a tradução local com o RPM instalado, execute `dimensions-recompiled --menu --ptbr "/caminho/TEXT.CSV"`. Para criar o RPM a partir do clone, instale `rpm-build` e execute `./tools/build-fedora-rpm.sh`.
 
 Pelo terminal, use `./Jogar-Fedora --disco "/caminho/disco.iso" --tu23 "/caminho/tu00000003_00000000"`. Passe `--ptbr "/caminho/TEXT.CSV"` para usar outra base, `--so-instalar` para preparar sem abrir ou `--reconfigurar` para reaplicar a tradução após editar o CSV de revisão indicado pelo launcher. Para adicionar a janela ao menu, execute `./Jogar-Fedora --criar-atalho "${XDG_DATA_HOME:-$HOME/.local/share}/applications/dimensions-recompiled.desktop"`.
 
@@ -71,6 +71,14 @@ Em **Controles → Teclado → Abrir / fechar Toy Pad**, escolha outra tecla. A 
 Busque por nome, mundo ou habilidade e filtre por personagens ou veículos. O launcher reconhece o clone em `../toypad/LD-ToyPad-Emulator/` e usa o catálogo diretamente. Também é possível colocar `charactermap.json` e `tokenmap.json` em `~/.local/share/dimensions-recompiled/toypad-catalog/`. [Catálogo do LD-ToyPad-Emulator](https://github.com/Berny23/LD-ToyPad-Emulator/tree/master/server/json)
 
 O launcher importa os retratos do disco, da atualização e dos DLCs instalados para a pasta local `toypad-game-images/`. Para usar imagens próprias, coloque PNGs de até 256 × 256 com o ID do modelo no nome, como `1.png` para Batman e `1006.png` para o Batmóvel, em `server/images/` no clone ou em `~/.local/share/dimensions-recompiled/toypad-images/`. O painel usa iniciais quando o modelo não tem retrato nos arquivos instalados. Os arquivos ficam locais.
+
+### Instalar DLCs no Fedora
+
+Extraia o ZIP ou 7z que contém seus DLCs. Abra **Jogar Dimensions** e, em **DLCs (opcionais)**, clique em **Pasta** e selecione a pasta com os pacotes STFS. O launcher também procura em subpastas, como `5752084B/00000002`. Mantenha os arquivos com os nomes originais. Na primeira instalação, clique em **Instalar e jogar**. Se o jogo já estiver instalado, clique em **Só instalar DLCs** para importar sem abrir o jogo.
+
+O launcher aceita os pacotes de LEGO Dimensions que já têm licença de uso sem vínculo a uma conta ou console no STFS. Uma vez importado, cada pacote fica em `saves/0000000000000000/5752084B/00000002/` com seus metadados em `Headers/00000002/` dentro da mesma pasta do título. Pacotes já instalados são ignorados. Se houver erro, consulte `instalacao.log` na pasta de dados.
+
+Para importar por terminal em uma instalação existente, execute `./Jogar-Fedora --somente-dlc --dlc "/caminho/da/pasta"`. Com o RPM instalado, substitua `./Jogar-Fedora` por `dimensions-recompiled`.
 
 ### Mover uma instalação existente
 
@@ -123,7 +131,7 @@ A interface nativa usa uma fonte do sistema com cobertura de acentos e cedilha n
 - **Title Update 23 (required).** Use TU23 for Media ID `72B1DD2A`, usually named `tu00000003_00000000`. TU24 can have the same filename. The launcher verifies the version against the hash of `Default.xexp`. [Digiex TU23 thread](https://digiex.net/threads/lego-dimensions-xbox-360-title-update-23-download-media-id-72b1dd2a.16623/)
 - **DLC (optional).** The packages are required only for their respective expansions. For the game update, use the TU23 listed above. [Digiex list of 30 packages](https://digiex.net/threads/lego-dimensions-free-dlc.16209/)
 
-Download the [launcher RPM](releases/dimensions-recompiled-launcher-0.1.38-2.fc44.x86_64.rpm) and run `sudo dnf install ./dimensions-recompiled-launcher-0.1.38-2.fc44.x86_64.rpm` from the directory containing it. The package adds **Jogar Dimensions** to the application menu. Open it and provide the ISO and TU23 during first setup. To supply a local translation with the installed RPM, run `dimensions-recompiled --menu --ptbr "/path/to/TEXT.CSV"`. To build the RPM from a clone, install `rpm-build` and run `./tools/build-fedora-rpm.sh`.
+Download the [launcher RPM](releases/dimensions-recompiled-launcher-0.1.38-3.fc44.x86_64.rpm) and run `sudo dnf install ./dimensions-recompiled-launcher-0.1.38-3.fc44.x86_64.rpm` from the directory containing it. The package adds **Jogar Dimensions** to the application menu. Open it and provide the ISO and TU23 during first setup. To supply a local translation with the installed RPM, run `dimensions-recompiled --menu --ptbr "/path/to/TEXT.CSV"`. To build the RPM from a clone, install `rpm-build` and run `./tools/build-fedora-rpm.sh`.
 
 For terminal setup, run `./Jogar-Fedora --disco "/path/to/disc.iso" --tu23 "/path/to/tu00000003_00000000"`. Pass `--ptbr "/path/to/TEXT.CSV"` for another base translation, `--so-instalar` to prepare without starting the game, or `--reconfigurar` to reapply the translation after editing the review CSV printed by the launcher. To add the window to the application menu, run `./Jogar-Fedora --criar-atalho "${XDG_DATA_HOME:-$HOME/.local/share}/applications/dimensions-recompiled.desktop"`.
 
@@ -144,6 +152,14 @@ Set a different key under **Controles → Teclado → Abrir / fechar Toy Pad** o
 Search by name, world, or ability and filter by characters or vehicles. The launcher reads the catalog from a clone at `../toypad/LD-ToyPad-Emulator/`. You can also place `charactermap.json` and `tokenmap.json` in `~/.local/share/dimensions-recompiled/toypad-catalog/`. [LD-ToyPad-Emulator catalog](https://github.com/Berny23/LD-ToyPad-Emulator/tree/master/server/json)
 
 The launcher imports portraits from the local disc, update, and installed DLC into `toypad-game-images/`. To use your own piece images, name PNGs up to 256 × 256 by model ID, such as `1.png` for Batman and `1006.png` for the Batmobile. Put them in the clone's `server/images/` directory or under `~/.local/share/dimensions-recompiled/toypad-images/`. Pieces use initials when their model has no portrait in the installed data. Image files stay local.
+
+### Install DLC on Fedora
+
+Unpack the ZIP or 7z containing your DLC. Open **Jogar Dimensions** and, under **DLCs (opcionais)**, select **Pasta** and choose the folder containing the original STFS packages. The launcher also searches subfolders such as `5752084B/00000002`. Keep the original filenames. Choose **Instalar e jogar** for a fresh installation or **Só instalar DLCs** to import DLC into an existing installation without starting the game.
+
+The launcher accepts LEGO Dimensions packages with a license already present in the STFS and unbound to an account or console. Imported packages live under `saves/0000000000000000/5752084B/00000002/`, with metadata in `Headers/00000002/` under the same title directory. Previously installed packages are skipped. See `instalacao.log` in the data directory for errors.
+
+To import from a terminal into an existing installation, run `./Jogar-Fedora --somente-dlc --dlc "/path/to/folder"`. With the RPM installed, use `dimensions-recompiled` instead of `./Jogar-Fedora`.
 
 ### Move an existing installation
 

@@ -108,7 +108,7 @@ def label(text, style):
     return result
 
 
-def choose_sources(disc, update, installed, cached=(), controls=None, achievements=None):
+def choose_sources(disc, update, installed, cached=(), controls=None, achievements=None, dlc=None):
     GLib.set_prgname("dimensions-recompiled")
     Gtk.init_check()
     display = Gdk.Display.get_default()
@@ -119,7 +119,7 @@ def choose_sources(disc, update, installed, cached=(), controls=None, achievemen
     Gtk.StyleContext.add_provider_for_display(display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
     Gtk.IconTheme.get_for_display(display).add_search_path(str(ICON.parent))
-    window = Gtk.Window(title="Jogar Dimensions", default_width=850, default_height=465,
+    window = Gtk.Window(title="Jogar Dimensions", default_width=850, default_height=525,
                         icon_name=ICON.stem)
     window.add_css_class("portal-launcher")
     loop = GLib.MainLoop()
@@ -162,6 +162,7 @@ def choose_sources(disc, update, installed, cached=(), controls=None, achievemen
     sources = [Path(value) if value and (Path(value).exists() or str(value) in cached) else None
                for value in (disc, update)]
     previous = sources.copy()
+    sources.append(Path(dlc) if dlc is not None else None)
     cards, subtitles = [], []
     dialogs = set()
     launch = Gtk.Button()
@@ -169,34 +170,43 @@ def choose_sources(disc, update, installed, cached=(), controls=None, achievemen
     toy_pad = Gtk.Button(label="Toy Pad", tooltip_text="Jogar com o painel do Toy Pad aberto")
     toy_pad.add_css_class("portal-tool")
     toy_pad.add_css_class("portal-secondary")
+    dlc_only = Gtk.Button(label="Só instalar DLCs")
+    dlc_only.add_css_class("portal-tool")
+    dlc_only.add_css_class("portal-secondary")
+    dlc_only.set_visible(installed)
+    clear_dlc = Gtk.Button(label="Limpar")
     status = label("", "hint")
     status.set_wrap(True)
 
     def refresh():
-        for current, card, subtitle in zip(sources, cards, subtitles):
+        for current, card, subtitle, placeholder in zip(sources, cards, subtitles, placeholders):
             if current is not None:
                 card.add_css_class("ready")
                 subtitle.set_text(current.name if current.exists() else f"{current.name} • importado")
                 subtitle.set_tooltip_text(str(current))
             else:
                 card.remove_css_class("ready")
-        ready = installed and all(sources) and sources == previous
-        launch.set_sensitive(all(sources))
-        toy_pad.set_sensitive(all(sources))
+                subtitle.set_text(placeholder)
+                subtitle.set_tooltip_text(None)
+        game_selected = all(sources[:2])
+        ready = installed and game_selected and sources[:2] == previous
+        launch.set_sensitive(game_selected)
+        toy_pad.set_sensitive(game_selected)
+        dlc_only.set_sensitive(sources[2] is not None)
+        clear_dlc.set_visible(sources[2] is not None)
         launch.set_label("Jogar" if ready else "Instalar e jogar")
         status.remove_css_class("ready-text")
         if ready:
             status.set_text("●  Pronto para jogar")
             status.add_css_class("ready-text")
-        elif all(sources):
+        elif game_selected:
             status.set_text("A instalação mostra o progresso em uma janela.")
         else:
             status.set_text("Selecione o disco e a atualização para continuar.")
 
     def browse(_button, index, folder):
         action = Gtk.FileChooserAction.SELECT_FOLDER if folder else Gtk.FileChooserAction.OPEN
-        dialog = Gtk.FileChooserNative.new("Disco de Xbox 360" if index == 0 else "Title Update 23",
-                                          window, action, "Selecionar", "Cancelar")
+        dialog = Gtk.FileChooserNative.new(headings[index], window, action, "Selecionar", "Cancelar")
         current = sources[index]
         if current is not None and current.exists():
             dialog.set_current_folder(Gio.File.new_for_path(str(current if current.is_dir() else current.parent)))
@@ -219,10 +229,10 @@ def choose_sources(disc, update, installed, cached=(), controls=None, achievemen
         dialog.connect("response", selected)
         dialog.show()
 
-    for index, (heading, placeholder, button_text) in enumerate((
-        ("Disco de Xbox 360", "Imagem ISO ou pasta extraída", "ISO"),
-        ("Title Update 23", "Arquivo original do TU23 ou pasta extraída", "Arquivo"),
-    )):
+    headings = ("Disco de Xbox 360", "Title Update 23", "DLCs (opcionais)")
+    placeholders = ("Imagem ISO ou pasta extraída", "Arquivo original do TU23 ou pasta extraída",
+                    "Pasta com os pacotes STFS")
+    for index, (heading, placeholder) in enumerate(zip(headings, placeholders)):
         card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         card.add_css_class("source-card")
         details = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
@@ -232,10 +242,15 @@ def choose_sources(disc, update, installed, cached=(), controls=None, achievemen
         subtitle.set_max_width_chars(32)
         details.append(subtitle)
         card.append(details)
-        for is_folder, caption in ((False, button_text), (True, "Pasta")):
+        buttons = (((False, "ISO"), (True, "Pasta")),
+                   ((False, "Arquivo"), (True, "Pasta")),
+                   ((True, "Pasta"),))
+        for is_folder, caption in buttons[index]:
             button = Gtk.Button(label=caption, valign=Gtk.Align.CENTER)
             button.connect("clicked", browse, index, is_folder)
             card.append(button)
+        if index == 2:
+            card.append(clear_dlc)
         form.append(card)
         cards.append(card)
         subtitles.append(subtitle)
@@ -244,6 +259,7 @@ def choose_sources(disc, update, installed, cached=(), controls=None, achievemen
                      valign=Gtk.Align.END, vexpand=True)
     footer.append(status)
     actions = Gtk.Box(spacing=10)
+    actions.append(dlc_only)
     actions.append(toy_pad)
     launch.set_hexpand(True)
     actions.append(launch)
@@ -251,16 +267,22 @@ def choose_sources(disc, update, installed, cached=(), controls=None, achievemen
     form.append(footer)
     result = []
 
-    def accepted(_button, open_toy_pad):
-        result.extend((*sources, open_toy_pad))
+    def accepted(_button, action):
+        result.extend((*sources, action))
         loop.quit()
+
+    def reset_dlc(_button):
+        sources[2] = None
+        refresh()
 
     def closed(_window):
         loop.quit()
         return True
 
-    launch.connect("clicked", accepted, False)
-    toy_pad.connect("clicked", accepted, True)
+    clear_dlc.connect("clicked", reset_dlc)
+    launch.connect("clicked", accepted, "play")
+    toy_pad.connect("clicked", accepted, "toypad")
+    dlc_only.connect("clicked", accepted, "dlc")
     window.connect("close-request", closed)
     refresh()
     window.present()

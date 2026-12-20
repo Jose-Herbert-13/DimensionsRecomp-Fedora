@@ -2,7 +2,7 @@
 
 Name:           dimensions-recompiled-launcher
 Version:        %{launcher_version}
-Release:        2%{?dist}
+Release:        3%{?dist}
 Summary:        Fedora setup and launcher for Dimensions Recompiled
 License:        MIT
 Source0:        %{name}-%{version}.tar.gz
@@ -20,8 +20,8 @@ Requires:       vulkan-loader
 %description
 Installs the Dimensions Recompiled launcher and a desktop entry. The first
 launch imports a local Xbox 360 disc ISO and Title Update 23, then builds the
-native game for the current user. Game data and the generated executable are
-stored in the user's data directory.
+native game for the current user. The launcher can also import optional DLC.
+Game data and the generated executable are stored in the user's data directory.
 
 %prep
 %autosetup
