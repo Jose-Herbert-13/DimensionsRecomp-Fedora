@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Jogar Dimensions
+Comment=Preparar e abrir Dimensions Recompiled no Fedora
+Comment[en]=Set up and launch Dimensions Recompiled on Fedora
+Icon=applications-games
+Exec=env SDL_VIDEODRIVER=x11 SDL_APP_ID=dimensions-recompiled /usr/bin/dimensions-recompiled --menu
+Terminal=false
+StartupWMClass=dimensions-recompiled
+Categories=Game;

@@ -48,6 +48,7 @@ game.log.*
 *.[zZ][iI][pP]
 *.7[zZ]
 *.[rR][aA][rR]
+*.rpm
 *.[xX][eE][xX]
 *.[xX][eE][xX][pP]
 *.[dD][aA][tT]
