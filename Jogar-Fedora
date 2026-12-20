@@ -547,7 +547,6 @@ def launch(args, data, cache):
     play = data / "jogo"
     binary, config = play / "legodimensions", play / "legodimensions.toml"
     disc_input, update_input = args.disco, args.tu23
-    fps = args.fps
     open_toy_pad = getattr(args, "toypad", False)
     saved_disc, saved_update = paths.get("disc"), paths.get("update")
     disc_cache = cached_version(data, paths, "disc", "disco")
@@ -584,9 +583,9 @@ def launch(args, data, cache):
                 except (OSError, ValueError):
                     status.set_text("Não foi possível ler a configuração das conquistas.")
 
-            disc_input, update_input, fps, show_toy_pad = choose_sources(
+            disc_input, update_input, show_toy_pad = choose_sources(
                 disc_input or saved_disc, update_input or saved_update, binary.is_file(),
-                cached_sources, fps=fps, controls=open_controls, achievements=open_achievements)
+                cached_sources, controls=open_controls, achievements=open_achievements)
             open_toy_pad = open_toy_pad or show_toy_pad
         except (ImportError, ValueError):
             pass  # Other desktops may only have the Zenity picker.
@@ -650,10 +649,14 @@ def launch(args, data, cache):
         else:
             supplemental_update(cache, update_root, modded, args)
     update_vulkan_compatibility(config)
-    if "bind_fullscreen" not in tomllib.loads(config.read_text()):
-        settings(config, {"bind_fullscreen": quote("F11")})
-    if fps is not None:
-        settings(config, {"frame_rate": quote(str(fps)), "framerate_limit": str(fps)})
+    configuration = tomllib.loads(config.read_text())
+    defaults = {}
+    if "bind_fullscreen" not in configuration:
+        defaults["bind_fullscreen"] = quote("F11")
+    if (configuration.get("frame_rate"), configuration.get("framerate_limit")) != ("30", 30):
+        defaults.update({"frame_rate": quote("30"), "framerate_limit": "30"})
+    if defaults:
+        settings(config, defaults)
     prepare_toy_pad_images(config, data)
     if args.so_instalar:
         say(f"Instalação pronta em {play}")
@@ -680,8 +683,6 @@ def cli():
                         help="instalador oficial 0.1.38 local para obter os arquivos extras")
     parser.add_argument("--ptbr", type=Path, help="TEXT.CSV da tradução PT-BR")
     parser.add_argument("--jobs", type=int, default=1, help="compilações em paralelo (padrão 1)")
-    parser.add_argument("--fps", type=int, choices=(30, 60),
-                        help="define e salva o limite de FPS e o alvo do jogo")
     parser.add_argument("--so-instalar", action="store_true", help="configura sem abrir o jogo")
     parser.add_argument("--reconfigurar", action="store_true", help="refaz a instalação e reaplica PT-BR")
     parser.add_argument("--criar-atalho", type=Path, metavar="ARQUIVO.desktop")

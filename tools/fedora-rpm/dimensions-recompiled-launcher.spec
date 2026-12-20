@@ -2,7 +2,7 @@
 
 Name:           dimensions-recompiled-launcher
 Version:        %{launcher_version}
-Release:        1%{?dist}
+Release:        2%{?dist}
 Summary:        Fedora setup and launcher for Dimensions Recompiled
 License:        MIT
 Source0:        %{name}-%{version}.tar.gz

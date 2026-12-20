@@ -108,7 +108,7 @@ def label(text, style):
     return result
 
 
-def choose_sources(disc, update, installed, cached=(), fps=None, controls=None, achievements=None):
+def choose_sources(disc, update, installed, cached=(), controls=None, achievements=None):
     GLib.set_prgname("dimensions-recompiled")
     Gtk.init_check()
     display = Gdk.Display.get_default()
@@ -242,15 +242,6 @@ def choose_sources(disc, update, installed, cached=(), fps=None, controls=None, 
 
     footer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=9,
                      valign=Gtk.Align.END, vexpand=True)
-    frame_rates = (None, 30, 60)
-    performance = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-    performance.append(label("Limite de FPS", "hint"))
-    frame_rate = Gtk.DropDown.new_from_strings(
-        ["Configuração atual", "30 FPS", "60 FPS (experimental)"])
-    frame_rate.set_selected(frame_rates.index(fps))
-    frame_rate.set_tooltip_text("Limite de FPS")
-    performance.append(frame_rate)
-    footer.append(performance)
     footer.append(status)
     actions = Gtk.Box(spacing=10)
     actions.append(toy_pad)
@@ -261,7 +252,7 @@ def choose_sources(disc, update, installed, cached=(), fps=None, controls=None, 
     result = []
 
     def accepted(_button, open_toy_pad):
-        result.extend((*sources, frame_rates[frame_rate.get_selected()], open_toy_pad))
+        result.extend((*sources, open_toy_pad))
         loop.quit()
 
     def closed(_window):

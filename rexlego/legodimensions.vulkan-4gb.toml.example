@@ -3,7 +3,7 @@
 
 bind_fullscreen = 'F11'
 
-# Keep console pacing at 30 FPS. Use 0 to remove the host cap.
+# Match the console's 30 FPS cadence.
 frame_rate = '30'
 framerate_limit = 30
 # Prefer host mailbox when available while keeping guest VBlank pacing independent.
