@@ -44,6 +44,12 @@
 
 **Instalação automática.** Abra **Jogar Dimensions** no menu de aplicativos e selecione a ISO do seu disco Xbox 360 e o arquivo original do **Title Update 23** (STFS, normalmente sem extensão). Os botões **Pasta** também aceitam conteúdo já extraído. O launcher extrai os arquivos localmente, reutiliza a extração nas próximas execuções, chama o `dnf` para as dependências faltantes e compila o jogo com Vulkan e SDL3. Também aplica o perfil para 4 GB de VRAM e prepara o PT-BR se a base estiver disponível em `temp_mod/`. Os arquivos de origem são lidos diretamente. A extração ocupa espaço adicional e fica junto dos saves e de `instalacao.log`, em `~/.local/share/dimensions-recompiled/` por padrão.
 
+**Referências de terceiros para os arquivos da instalação**
+
+- **Disco Xbox 360.** A ficha do disco WR-2123 mostra a edição que o launcher espera. Use o dump do seu próprio disco. [Ficha no Vimm’s Lair](https://vimm.net/vault/79152)
+- **Title Update 23 (obrigatório).** Use o TU23 para o Media ID `72B1DD2A`, normalmente chamado `tu00000003_00000000`. O TU24 pode ter o mesmo nome de arquivo. O launcher verifica a versão pelo hash de `Default.xexp`. [Tópico do TU23 no Digiex](https://digiex.net/threads/lego-dimensions-xbox-360-title-update-23-download-media-id-72b1dd2a.16623/)
+- **DLCs (opcionais).** Os pacotes são necessários apenas para as respectivas expansões. Para a atualização do jogo, use o TU23 indicado acima. [Lista dos 30 pacotes no Digiex](https://digiex.net/threads/lego-dimensions-free-dlc.16209/)
+
 Baixe o [RPM do launcher](releases/dimensions-recompiled-launcher-0.1.38-2.fc44.x86_64.rpm) e instale-o com `sudo dnf install ./dimensions-recompiled-launcher-0.1.38-2.fc44.x86_64.rpm` na pasta do arquivo. O pacote já instala **Jogar Dimensions** no menu. Abra o aplicativo e forneça a ISO e o TU23 na primeira configuração. Para fornecer a tradução local com o RPM instalado, execute `dimensions-recompiled --menu --ptbr "/caminho/TEXT.CSV"`. Para criar o RPM a partir do clone, instale `rpm-build` e execute `./tools/build-fedora-rpm.sh`.
 
 Pelo terminal, use `./Jogar-Fedora --disco "/caminho/disco.iso" --tu23 "/caminho/tu00000003_00000000"`. Passe `--ptbr "/caminho/TEXT.CSV"` para usar outra base, `--so-instalar` para preparar sem abrir ou `--reconfigurar` para reaplicar a tradução após editar o CSV de revisão indicado pelo launcher. Para adicionar a janela ao menu, execute `./Jogar-Fedora --criar-atalho "${XDG_DATA_HOME:-$HOME/.local/share}/applications/dimensions-recompiled.desktop"`.
@@ -110,6 +116,12 @@ A interface nativa usa uma fonte do sistema com cobertura de acentos e cedilha n
 - Brazilian Portuguese translation mods and a tool for reviewing missing entries and merging supplemental translations. Game dumps, translations, and other game assets stay local.
 
 **Automatic setup.** Open **Jogar Dimensions** from the application menu and select your Xbox 360 disc ISO and the original **Title Update 23** file (an STFS package, usually with no extension). The **Pasta** buttons also accept extracted folders. The launcher extracts and reuses local copies, uses `dnf` for missing dependencies, and builds the game with Vulkan and SDL3. It applies the 4 GB VRAM profile and prepares the PT-BR mod if the community translation is available in `temp_mod/`. Extraction requires additional disk space. Extracted files, saves, and `instalacao.log` are in `~/.local/share/dimensions-recompiled/` by default.
+
+**Third-party references for the setup files**
+
+- **Xbox 360 disc.** The WR-2123 disc entry identifies the edition expected by the launcher. Use a dump of your own disc. [Vimm’s Lair disc entry](https://vimm.net/vault/79152)
+- **Title Update 23 (required).** Use TU23 for Media ID `72B1DD2A`, usually named `tu00000003_00000000`. TU24 can have the same filename. The launcher verifies the version against the hash of `Default.xexp`. [Digiex TU23 thread](https://digiex.net/threads/lego-dimensions-xbox-360-title-update-23-download-media-id-72b1dd2a.16623/)
+- **DLC (optional).** The packages are required only for their respective expansions. For the game update, use the TU23 listed above. [Digiex list of 30 packages](https://digiex.net/threads/lego-dimensions-free-dlc.16209/)
 
 Download the [launcher RPM](releases/dimensions-recompiled-launcher-0.1.38-2.fc44.x86_64.rpm) and run `sudo dnf install ./dimensions-recompiled-launcher-0.1.38-2.fc44.x86_64.rpm` from the directory containing it. The package adds **Jogar Dimensions** to the application menu. Open it and provide the ISO and TU23 during first setup. To supply a local translation with the installed RPM, run `dimensions-recompiled --menu --ptbr "/path/to/TEXT.CSV"`. To build the RPM from a clone, install `rpm-build` and run `./tools/build-fedora-rpm.sh`.
 
