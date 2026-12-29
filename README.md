@@ -37,7 +37,7 @@
 
 Selecione o ZIP `legodimensions-ptbr_by_thedoctordev.zip` ou o `TEXT.CSV` da base TheDoctorDev 1.0.0. O [complemento PT-BR deste fork](tools/ptbr_install.py) é gerado localmente a partir da base e do TU23. A primeira execução baixa o [modelo inglês → português brasileiro](https://argos-net.com/v1/translate-en_pb-1_9.argosmodel) (66 MB) e instala CTranslate2 e SentencePiece em um ambiente Python separado. A tradução roda no computador, preserva as revisões manuais de `missing_strings_ptbr.csv` e mantém os arquivos do jogo fora do Git.
 
-A base TheDoctorDev precisa ser fornecida pelo jogador. O [projeto PT-BR de Ssauntss no GameBanana](https://gamebanana.com/wips/103608) é uma tradução independente para outras plataformas. Use o pacote Xbox 360 indicado acima para reproduzir o complemento.
+Baixe o [ZIP da tradução PT-BR de TheDoctorDev](https://gamebanana.com/dl/1840053) e selecione-o no instalador sem extrair. [Página do mod no GameBanana](https://gamebanana.com/mods/723653)
 
 
 **Neste fork**
@@ -125,7 +125,7 @@ A interface nativa usa uma fonte do sistema com cobertura de acentos e cedilha n
 
 Select the TheDoctorDev 1.0.0 ZIP `legodimensions-ptbr_by_thedoctordev.zip` or its `TEXT.CSV`. The [fork's PT-BR supplement](tools/ptbr_install.py) is generated locally from the base and TU23. The first run downloads the [English to Brazilian Portuguese model](https://argos-net.com/v1/translate-en_pb-1_9.argosmodel) (66 MB) and installs CTranslate2 and SentencePiece in a separate Python environment. Translation runs on the player's computer and preserves manual changes in `missing_strings_ptbr.csv`. Game files stay outside Git.
 
-The player supplies the TheDoctorDev base. [Ssauntss's PT-BR project on GameBanana](https://gamebanana.com/wips/103608) is a separate translation for other platforms. Use the Xbox 360 package described above to reproduce this supplement.
+Download the [TheDoctorDev Brazilian Portuguese ZIP](https://gamebanana.com/dl/1840053) and select it in the installer without extracting it. [GameBanana mod page](https://gamebanana.com/mods/723653)
 
 
 **In this fork**
