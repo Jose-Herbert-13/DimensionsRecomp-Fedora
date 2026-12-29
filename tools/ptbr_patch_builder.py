@@ -440,7 +440,7 @@ def check_font(font: Path, text: Path | None) -> int:
     return 0
 
 
-def main() -> int:
+def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     analyze = commands.add_parser("scan", help="create the grouped review CSV")
@@ -461,7 +461,7 @@ def main() -> int:
                        help="keep reviewed translations and defer the largest unreviewed rows if needed")
     build.add_argument("--compact-xbox360", action="store_true",
                        help="fit the runtime slot by trimming unused languages on non-Xbox-360 rows")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     try:
         if args.command == "check-font":
             return check_font(args.font_json, args.text)

@@ -33,6 +33,13 @@
 
 ## Fedora e Português do Brasil
 
+### Tradução PT-BR
+
+Selecione o ZIP `legodimensions-ptbr_by_thedoctordev.zip` ou o `TEXT.CSV` da base TheDoctorDev 1.0.0. O [complemento PT-BR deste fork](tools/ptbr_install.py) é gerado localmente a partir da base e do TU23. A primeira execução baixa o [modelo inglês → português brasileiro](https://argos-net.com/v1/translate-en_pb-1_9.argosmodel) (66 MB) e instala CTranslate2 e SentencePiece em um ambiente Python separado. A tradução roda no computador, preserva as revisões manuais de `missing_strings_ptbr.csv` e mantém os arquivos do jogo fora do Git.
+
+A base TheDoctorDev precisa ser fornecida pelo jogador. O [projeto PT-BR de Ssauntss no GameBanana](https://gamebanana.com/wips/103608) é uma tradução independente para outras plataformas. Use o pacote Xbox 360 indicado acima para reproduzir o complemento.
+
+
 **Neste fork**
 
 - Build nativo para Fedora x86_64 com Vulkan e SDL3 pelo `Jogar-Fedora`.
@@ -50,9 +57,9 @@
 - **Title Update 23 (obrigatório).** Use o TU23 para o Media ID `72B1DD2A`, normalmente chamado `tu00000003_00000000`. O TU24 pode ter o mesmo nome de arquivo. O launcher verifica a versão pelo hash de `Default.xexp`. [Tópico do TU23 no Digiex](https://digiex.net/threads/lego-dimensions-xbox-360-title-update-23-download-media-id-72b1dd2a.16623/)
 - **DLCs (opcionais).** Os pacotes são necessários apenas para as respectivas expansões. Para a atualização do jogo, use o TU23 indicado acima. [Lista dos 30 pacotes no Digiex](https://digiex.net/threads/lego-dimensions-free-dlc.16209/)
 
-Baixe o [RPM do launcher](releases/dimensions-recompiled-launcher-0.1.38-3.fc44.x86_64.rpm) e instale-o com `sudo dnf install ./dimensions-recompiled-launcher-0.1.38-3.fc44.x86_64.rpm` na pasta do arquivo. O pacote já instala **Jogar Dimensions** no menu. Abra o aplicativo e forneça a ISO e o TU23 na primeira configuração. Para fornecer a tradução local com o RPM instalado, execute `dimensions-recompiled --menu --ptbr "/caminho/TEXT.CSV"`. Para criar o RPM a partir do clone, instale `rpm-build` e execute `./tools/build-fedora-rpm.sh`.
+Baixe o [RPM do launcher](releases/dimensions-recompiled-launcher-0.1.38-4.fc44.x86_64.rpm) e instale-o com `sudo dnf install ./dimensions-recompiled-launcher-0.1.38-4.fc44.x86_64.rpm` na pasta do arquivo. O pacote já instala **Jogar Dimensions** no menu. Abra o aplicativo e forneça a ISO e o TU23 na primeira configuração. Para fornecer a tradução local com o RPM instalado, execute `dimensions-recompiled --menu --ptbr "/caminho/traducao.zip"`. Para criar o RPM a partir do clone, instale `rpm-build` e execute `./tools/build-fedora-rpm.sh`.
 
-Pelo terminal, use `./Jogar-Fedora --disco "/caminho/disco.iso" --tu23 "/caminho/tu00000003_00000000"`. Passe `--ptbr "/caminho/TEXT.CSV"` para usar outra base, `--so-instalar` para preparar sem abrir ou `--reconfigurar` para reaplicar a tradução após editar o CSV de revisão indicado pelo launcher. Para adicionar a janela ao menu, execute `./Jogar-Fedora --criar-atalho "${XDG_DATA_HOME:-$HOME/.local/share}/applications/dimensions-recompiled.desktop"`.
+Pelo terminal, use `./Jogar-Fedora --disco "/caminho/disco.iso" --tu23 "/caminho/tu00000003_00000000"`. Passe `--ptbr "/caminho/traducao.zip"` para usar outra base, `--so-instalar` para preparar sem abrir ou `--reconfigurar` para reaplicar a tradução após editar o CSV de revisão indicado pelo launcher. Para adicionar a janela ao menu, execute `./Jogar-Fedora --criar-atalho "${XDG_DATA_HOME:-$HOME/.local/share}/applications/dimensions-recompiled.desktop"`.
 
 Na instalação ou no primeiro uso de uma instalação existente, o launcher pode baixar o instalador oficial 0.1.38 (322 MB) para importar os dois arquivos extras que o Novo Jogo precisa. Se você já tem esse instalador, passe `--instalador-oficial "/caminho/DimensionsRecompiled-Setup.exe"`. O launcher verifica os hashes e extrai os arquivos de dados sem executar o instalador do Windows.
 
@@ -114,6 +121,13 @@ A interface nativa usa uma fonte do sistema com cobertura de acentos e cedilha n
 
 ## Fedora and Brazilian Portuguese
 
+### Brazilian Portuguese translation
+
+Select the TheDoctorDev 1.0.0 ZIP `legodimensions-ptbr_by_thedoctordev.zip` or its `TEXT.CSV`. The [fork's PT-BR supplement](tools/ptbr_install.py) is generated locally from the base and TU23. The first run downloads the [English to Brazilian Portuguese model](https://argos-net.com/v1/translate-en_pb-1_9.argosmodel) (66 MB) and installs CTranslate2 and SentencePiece in a separate Python environment. Translation runs on the player's computer and preserves manual changes in `missing_strings_ptbr.csv`. Game files stay outside Git.
+
+The player supplies the TheDoctorDev base. [Ssauntss's PT-BR project on GameBanana](https://gamebanana.com/wips/103608) is a separate translation for other platforms. Use the Xbox 360 package described above to reproduce this supplement.
+
+
 **In this fork**
 
 - Native Fedora x86_64 build with Vulkan and SDL3 through `Jogar-Fedora`.
@@ -131,9 +145,9 @@ A interface nativa usa uma fonte do sistema com cobertura de acentos e cedilha n
 - **Title Update 23 (required).** Use TU23 for Media ID `72B1DD2A`, usually named `tu00000003_00000000`. TU24 can have the same filename. The launcher verifies the version against the hash of `Default.xexp`. [Digiex TU23 thread](https://digiex.net/threads/lego-dimensions-xbox-360-title-update-23-download-media-id-72b1dd2a.16623/)
 - **DLC (optional).** The packages are required only for their respective expansions. For the game update, use the TU23 listed above. [Digiex list of 30 packages](https://digiex.net/threads/lego-dimensions-free-dlc.16209/)
 
-Download the [launcher RPM](releases/dimensions-recompiled-launcher-0.1.38-3.fc44.x86_64.rpm) and run `sudo dnf install ./dimensions-recompiled-launcher-0.1.38-3.fc44.x86_64.rpm` from the directory containing it. The package adds **Jogar Dimensions** to the application menu. Open it and provide the ISO and TU23 during first setup. To supply a local translation with the installed RPM, run `dimensions-recompiled --menu --ptbr "/path/to/TEXT.CSV"`. To build the RPM from a clone, install `rpm-build` and run `./tools/build-fedora-rpm.sh`.
+Download the [launcher RPM](releases/dimensions-recompiled-launcher-0.1.38-4.fc44.x86_64.rpm) and run `sudo dnf install ./dimensions-recompiled-launcher-0.1.38-4.fc44.x86_64.rpm` from the directory containing it. The package adds **Jogar Dimensions** to the application menu. Open it and provide the ISO and TU23 during first setup. To supply a local translation with the installed RPM, run `dimensions-recompiled --menu --ptbr "/path/to/translation.zip"`. To build the RPM from a clone, install `rpm-build` and run `./tools/build-fedora-rpm.sh`.
 
-For terminal setup, run `./Jogar-Fedora --disco "/path/to/disc.iso" --tu23 "/path/to/tu00000003_00000000"`. Pass `--ptbr "/path/to/TEXT.CSV"` for another base translation, `--so-instalar` to prepare without starting the game, or `--reconfigurar` to reapply the translation after editing the review CSV printed by the launcher. To add the window to the application menu, run `./Jogar-Fedora --criar-atalho "${XDG_DATA_HOME:-$HOME/.local/share}/applications/dimensions-recompiled.desktop"`.
+For terminal setup, run `./Jogar-Fedora --disco "/path/to/disc.iso" --tu23 "/path/to/tu00000003_00000000"`. Pass `--ptbr "/path/to/translation.zip"` for another base translation, `--so-instalar` to prepare without starting the game, or `--reconfigurar` to reapply the translation after editing the review CSV printed by the launcher. To add the window to the application menu, run `./Jogar-Fedora --criar-atalho "${XDG_DATA_HOME:-$HOME/.local/share}/applications/dimensions-recompiled.desktop"`.
 
 On setup or when first using an existing installation, the launcher may download the official 0.1.38 installer (322 MB) to import the two supplemental files that New Game requires. If you already have the installer, pass `--instalador-oficial "/path/to/DimensionsRecompiled-Setup.exe"`. The launcher verifies the hashes and extracts the data without running the Windows installer.
 

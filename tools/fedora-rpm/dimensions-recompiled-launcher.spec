@@ -2,7 +2,7 @@
 
 Name:           dimensions-recompiled-launcher
 Version:        %{launcher_version}
-Release:        3%{?dist}
+Release:        4%{?dist}
 Summary:        Fedora setup and launcher for Dimensions Recompiled
 License:        MIT
 Source0:        %{name}-%{version}.tar.gz
@@ -10,6 +10,7 @@ ExclusiveArch:  x86_64
 
 Requires:       bash
 Requires:       python3 >= 3.11
+Requires:       python3-pip
 Requires:       python3-gobject
 Requires:       python3-cairo
 Requires:       gtk4

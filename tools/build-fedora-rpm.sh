@@ -24,7 +24,7 @@ while IFS= read -r -d '' path; do
     rexlego/src/*.cpp|rexlego/src/*.h|rexlego/res/*.rc|\
     DimensionsModManager-CLI/*.cs|DimensionsModManager-CLI/*.csproj|DimensionsModManager-CLI/*.patch|\
     rexlego-installer/StfsPackage.cs|rexlego-installer/Xex2Info.cs|rexlego-installer/KnownGame.cs|\
-    tools/launcher*.py|tools/fedora_toypad*.py|tools/ptbr_patch_builder.py|tools/toypad_icon_import.py|\
+    tools/launcher*.py|tools/fedora_toypad*.py|tools/ptbr_*.py|tools/ptbr_ui.json|tools/toypad_icon_import.py|\
     tools/rexglue-*.patch|tools/apply-rexglue-vulkan-patch.sh|\
     tools/tu23-import/Program.cs|tools/tu23-import/Tu23Import.csproj)
       if [[ ! -f "$root/$path" || -L "$root/$path" ]]; then
@@ -40,7 +40,7 @@ done < <(git -C "$root" ls-files -z)
 test -x "$source_dir/Jogar-Fedora"
 install -m 644 "$root/tools/fedora-rpm/dimensions-recompiled.desktop" "$source_dir/"
 tar -czf "$build/SOURCES/$name-$version.tar.gz" -C "$build" "$name-$version"
-rpmbuild -bb --define "_topdir $build" --define "launcher_version $version" \
+rpmbuild -bb --define "_tmppath $build" --define "_topdir $build" --define "launcher_version $version" \
   "$root/tools/fedora-rpm/dimensions-recompiled-launcher.spec"
 
 for package in "$build"/RPMS/x86_64/"$name"-*.rpm; do

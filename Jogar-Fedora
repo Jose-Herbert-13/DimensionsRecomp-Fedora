@@ -18,6 +18,7 @@ import tempfile
 import tomllib
 from zipfile import BadZipFile
 
+from tools.ptbr_install import prepare as prepare_ptbr
 from tools.launcher_media import DiscImage, xex_identity
 from tools.launcher_update import complete as has_official_update, ensure_official_update
 
@@ -483,6 +484,7 @@ def prepare_mod(cli, update, stage, base, review, mods, selected, enable_ptbr, l
     review.mkdir(parents=True, exist_ok=True)
     mods.mkdir(parents=True, exist_ok=True)
     original = review / "original_tu23.csv"
+    cache_path = stage.parent.parent / "ptbr-engine"
     translated = False
     with tempfile.TemporaryDirectory(dir=stage, prefix="mod-") as temporary, ExitStack() as rollback:
         work = Path(temporary)
@@ -505,20 +507,16 @@ def prepare_mod(cli, update, stage, base, review, mods, selected, enable_ptbr, l
                 match = re.search(r"^entry .* z=([0-9]+) s=", result, re.M)
                 if match is None:
                     raise SetupError("Tamanho da entrada TEXT.CSV indisponível.")
-                options = ("--original", original, "--base", base, "--review",
-                           review / "missing_strings_ptbr.csv")
-                builder = ROOT / "tools/ptbr_patch_builder.py"
-                if not (review / "missing_strings_ptbr.csv").exists():
-                    run(sys.executable, builder, "scan", *options, log=log)
-                run(sys.executable, builder, "merge", *options, "--max-bytes", match[1],
-                    "--compact-xbox360", "--fit-community", "--output-mod", available / MOD, log=log)
+                say("Gerando o complemento PT-BR local. A primeira execução baixa o modelo.")
+                prepare_ptbr(original, base, review / "missing_strings_ptbr.csv", available / MOD,
+                             int(match[1]), cache_path)
                 if enable_ptbr:
                     run(cli, "apply", candidate, available, "x360", *selection, MOD, log=log)
                     selection.append(MOD)
                 shutil.copytree(available / MOD, mods / MOD, dirs_exist_ok=True)
                 translated = True
                 say(f"Tradução preparada. Planilha de revisão em {review / 'missing_strings_ptbr.csv'}")
-            except (SetupError, OSError) as error:
+            except (SetupError, OSError, ValueError, subprocess.CalledProcessError, BadZipFile) as error:
                 # A failed patch can leave the working archives half-written.
                 # Discard this attempt before making a fresh unmodified copy.
                 say(f"O PT-BR não foi aplicado. O jogo abrirá em inglês. {error}")
@@ -690,6 +688,13 @@ def launch(args, data, cache):
                                  "Selecione o arquivo do TU23 ou a pasta extraída", update_cache)
     requested_base = args.ptbr or (paths.get("base") if paths.get("base") != str(COMMUNITY) else None)
     base = locator(requested_base or COMMUNITY)
+    if args.menu and not requested_base and not base.is_file() and not state.get("ready") and gui():
+        selected = subprocess.run(["zenity", "--file-selection", "--title",
+                                   "Selecione o ZIP ou TEXT.CSV da tradução PT-BR (opcional)",
+                                   "--file-filter=Tradução | *.zip *.ZIP *.csv *.CSV"],
+                                  text=True, capture_output=True)
+        if selected.returncode == 0 and selected.stdout.strip():
+            base = Path(selected.stdout.strip())
     if not base.is_file() and requested_base:
         raise SetupError(f"Arquivo de tradução não encontrado: {base}")
     base = base if base.is_file() else None
@@ -781,7 +786,7 @@ def cli():
                         help="importa --dlc em uma instalação existente sem abrir o jogo")
     parser.add_argument("--instalador-oficial", type=Path,
                         help="instalador oficial 0.1.38 local para obter os arquivos extras")
-    parser.add_argument("--ptbr", type=Path, help="TEXT.CSV da tradução PT-BR")
+    parser.add_argument("--ptbr", type=Path, help="ZIP ou TEXT.CSV da tradução PT-BR")
     parser.add_argument("--jobs", type=int, default=1, help="compilações em paralelo (padrão 1)")
     parser.add_argument("--so-instalar", action="store_true", help="configura sem abrir o jogo")
     parser.add_argument("--reconfigurar", action="store_true", help="refaz a instalação e reaplica PT-BR")
