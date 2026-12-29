@@ -36,7 +36,8 @@ def model_path(cache):
     cache.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=cache) as tmp:
         archive = Path(tmp) / "model.zip"
-        with urllib.request.urlopen(MODEL_URL, timeout=90) as response, archive.open("wb") as out:
+        request = urllib.request.Request(MODEL_URL, headers={"User-Agent": "DimensionsRecomp/1.0"})
+        with urllib.request.urlopen(request, timeout=90) as response, archive.open("wb") as out:
             shutil.copyfileobj(response, out)
         with archive.open("rb") as stream:
             if hashlib.file_digest(stream, "sha256").hexdigest() != MODEL_SHA256:
